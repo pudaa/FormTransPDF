@@ -120,6 +120,7 @@ class PDFViewerCore(QWidget):
         self._layout_engine = PdfLayoutEngine(self._pdf_view)
         self._text_extractor = PdfTextExtractor()
         self._text_extractor.page_ready.connect(self._on_text_page_ready)
+        self._text_extractor.obstacles_ready.connect(self._on_obstacles_ready)
         self._text_extractor.all_ready.connect(self._on_text_all_ready)
 
         # 文本选中状态
@@ -334,6 +335,7 @@ class PDFViewerCore(QWidget):
 
         # 新建会话：提取结果 / 粗糙翻译状态随会话保留
         self._text_spans = {}
+        self._text_obstacles: dict[int, list] = {}   # page -> 图元矩形（PDF 坐标）
         self._cover_segments = {}
         self._rough_translations = {}
         self._cover_mode = COVER_TRANSPARENT
@@ -343,6 +345,7 @@ class PDFViewerCore(QWidget):
             "doc": self._doc,
             "doc_id": current_id,
             "spans": self._text_spans,
+            "obstacles": self._text_obstacles,
             "segments": self._cover_segments,
             "translations": self._rough_translations,
             "extraction_complete": False,
@@ -803,8 +806,12 @@ class PDFViewerCore(QWidget):
                 out[pg] = rows
         return out
 
-    def apply_rough_translations(self, translations: dict) -> int:
-        """注入历史粗译（仅接受当前分段中存在的 (page, idx) 键），返回采纳数。"""
+    def apply_rough_translations(self, translations: dict, sources: dict | None = None) -> int:
+        """注入历史粗译（仅接受当前分段中存在的 (page, idx) 键），返回采纳数。
+
+        :param sources: {(page, idx): 原文}；提供时逐段比对原文，分段算法
+                        或列切分变化导致键错位的段直接跳过，避免译文串段。
+        """
         applied = 0
         pages: set[int] = set()
         for key, dst in (translations or {}).items():
@@ -814,6 +821,10 @@ class PDFViewerCore(QWidget):
             segs = self._cover_segments.get(pg)
             if not segs or not (0 <= idx < len(segs)):
                 continue
+            if sources is not None:
+                src = sources.get(key)
+                if src is not None and src.strip() != segs[idx].text.strip():
+                    continue  # 分段变化 → 键错位，宁可重译
             if isinstance(dst, str) and dst.strip():
                 self._rough_translations[(pg, idx)] = dst
                 pages.add(pg)
@@ -867,11 +878,19 @@ class PDFViewerCore(QWidget):
             return
         if self._cover_mode != COVER_TRANSPARENT:
             self._resolve_display()
+        # spans 供覆盖层识别「未进入段落、但紧邻有译文段」的游离原文
+        # （页眉/引用编号/公式碎片），一并遮盖，避免与译文混排。
+        spans = (self._session or {}).get("spans") or self._text_spans
+        obstacles = (self._session or {}).get("obstacles") or getattr(
+            self, "_text_obstacles", {}
+        )
         self._text_overlay.set_cover(
             self._cover_segments,
             {l.page_num: l for l in self._last_layouts},
             bump=bump,
             bump_pages=dirty_pages,
+            spans=spans,
+            obstacles=obstacles,
         )
 
     def _schedule_flush(self, pages: set[int], immediate: bool = False) -> None:
@@ -1008,6 +1027,12 @@ class PDFViewerCore(QWidget):
 
         # 轻量存储后去抖合并重算：数百页逐页触发全文档视口重算会冻结 UI
         self._extract_refresh.start()
+
+    def _on_obstacles_ready(self, page_num: int, obstacles: list, doc_id: int):
+        """后台返回单页图元区域（图片/表格线），供合并块避让。"""
+        if doc_id != self._doc_id:
+            return
+        self._text_obstacles[page_num] = obstacles
 
     def _on_text_all_ready(self, doc_id: int):
         if doc_id == self._doc_id:

@@ -26,6 +26,12 @@ from src.ui.base.theme import Colors, DIVIDER_STYLE, _contrast_text, theme_manag
 # ═══════════════════════════════════════════════════════════════
 
 TRANSLATOR_OPTIONS: dict[str, dict] = {
+    "local": {
+        # 内置 llama.cpp 引擎：无需 API Key、无需手动配置模型，
+        # 首次翻译时自动按需加载 Hy-MT3，空闲 4 分钟自动释放显存。
+        "label": "内置引擎（推荐）", "needs_key": False, "needs_model": True,
+        "models": ["Hy-MT3 1.8B (Q4_K_M) — 推荐"],
+    },
     "openai": {
         "label": "OpenAI", "needs_key": True, "needs_model": True,
         # 2026-08: GPT-5.6 家族 GA；luna 最便宜，适合翻译场景
@@ -463,21 +469,40 @@ class SettingsPanel(QWidget):
 
     def build_task(self, pdf_path: str) -> TranslationTask:
         from pathlib import Path
+        translator = str(self._translator_combo.currentData() or "openai")
+        if translator == "local":
+            # 内置引擎：端点/模型由 engine.run() 注入，这里只给占位值
+            api_key, model, base_url = "dummy", "hy-mt3-1.8b", ""
+        else:
+            api_key = self._api_key_input.text().strip()
+            model = self._model_combo.currentText().strip()
+            base_url = self._base_url_input.text().strip()
         return TranslationTask(
             input_pdf=Path(pdf_path),
             lang_in=self._lang_in_combo.currentData(),
             lang_out=self._lang_out_combo.currentData(),
-            translator=self._translator_combo.currentData(),
-            api_key=self._api_key_input.text().strip(),
-            model=self._model_combo.currentText().strip(),
-            base_url=self._base_url_input.text().strip(),
+            translator=translator,
+            api_key=api_key,
+            model=model,
+            base_url=base_url,
             output_mode=self._output_mode_combo.currentData(),
         )
 
     def translation_profile(self) -> dict[str, str]:
         """导出当前翻译配置，供即时翻译窗口复用。"""
+        translator = str(self._translator_combo.currentData() or "openai")
+        if translator == "local":
+            # 内置引擎的端点由 local_engine 单例动态分配，这里不传旧值
+            return {
+                "translator": "local",
+                "api_key": "",
+                "model": "hy-mt3-1.8b",
+                "base_url": "",
+                "lang_in": str(self._lang_in_combo.currentData() or "en"),
+                "lang_out": str(self._lang_out_combo.currentData() or "zh"),
+            }
         return {
-            "translator": str(self._translator_combo.currentData() or "openai"),
+            "translator": translator,
             "api_key": self._api_key_input.text().strip(),
             "model": self._model_combo.currentText().strip(),
             "base_url": self._base_url_input.text().strip(),
@@ -496,10 +521,19 @@ class SettingsPanel(QWidget):
         needs_key = meta.get("needs_key", True)
         needs_model = meta.get("needs_model", True)
         is_ollama = (key == "ollama")
+        is_local = (key == "local")
 
         self._api_key_input.setVisible(needs_key)
-        self._model_combo.setVisible(needs_model)
-        self._ollama_hint.setVisible(is_ollama)
+        self._model_combo.setVisible(needs_model and not is_local)  # 内置引擎只有一档，隐藏下拉
+        self._base_url_input.setVisible(not is_local)               # 端点由引擎动态分配
+        if is_local:
+            self._ollama_hint.setText(
+                "内置翻译引擎：首次翻译时自动加载 Hy-MT3（约 1.3 GB），"
+                "空闲 4 分钟后自动释放显存。无需 API Key 或其他配置。"
+            )
+        elif is_ollama:
+            self._ollama_hint.setText("Ollama 无需 API Key；请确保服务已启动")
+        self._ollama_hint.setVisible(is_ollama or is_local)
 
         # 刷新按钮：仅对支持模型列表接口的服务显示
         self._refresh_btn.setVisible(needs_model and key in _REFRESHABLE)

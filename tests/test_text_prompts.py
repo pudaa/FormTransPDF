@@ -46,6 +46,25 @@ def test_supports_batch():
     assert not text_mod.supports_batch({"translator": "bing"})
     assert not text_mod.supports_batch({"translator": "google"})
     assert not text_mod.supports_batch({"translator": "deepl"})
+    assert not text_mod.supports_batch({"translator": "local"})  # 1.8B 批量格式未验证
+
+
+def test_local_payload_official_params():
+    """内置引擎用 Hy-MT3 官方参数，且没有 system 消息。"""
+    p = text_mod._local_payload("Hello", "en", "zh", glossary="Q=质量")
+    assert p["temperature"] == 0.7
+    assert p["top_p"] == 0.6
+    assert p["top_k"] == 20
+    assert p["repeat_penalty"] == 1.05
+    assert len(p["messages"]) == 1
+    assert p["messages"][0]["role"] == "user"
+    assert "Fig. 3" in p["messages"][0]["content"]  # 引用标记约束
+    assert "Q=质量" in p["messages"][0]["content"]  # 术语表
+
+
+def test_local_default_base_url():
+    prof = text_mod.normalize_translation_profile({"translator": "local"})
+    assert prof.base_url == text_mod.LOCAL_PLACEHOLDER_URL
 
 
 def test_normalize_carries_glossary():

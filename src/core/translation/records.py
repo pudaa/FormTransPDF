@@ -196,6 +196,34 @@ def load_rough_sidecar(path: str | Path) -> dict | None:
     return data
 
 
+def rough_sources_from_sidecar(data: dict) -> dict[tuple[int, int], str]:
+    """从 sidecar 提取 {(page, idx): 原文}，用于分段变化时的错位校验。
+
+    分段算法/列切分一旦调整，(page, idx) 就会指向不同的段；只按 idx 注入
+    会把 A 段译文贴到 B 段上。注入前比对原文，不一致就跳过（宁可重译）。
+    """
+    out: dict[tuple[int, int], str] = {}
+    for pg_str, rows in (data.get("pages") or {}).items():
+        try:
+            pg = int(pg_str)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            src = row.get("src")
+            if not (isinstance(src, str) and src.strip()):
+                continue
+            try:
+                idx = int(row.get("i", -1))
+            except (TypeError, ValueError):
+                continue
+            out[(pg, idx)] = src
+    return out
+
+
 def rough_translations_from_sidecar(data: dict) -> dict[tuple[int, int], str]:
     """从 sidecar 提取 {(page, idx): 译文}（丢弃空译文）。"""
     out: dict[tuple[int, int], str] = {}

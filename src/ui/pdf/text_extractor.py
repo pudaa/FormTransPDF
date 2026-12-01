@@ -26,6 +26,12 @@ class TextSpan:
     pdf_height: float
     font_size: float
     block_id: int = 0   # 所属文本块（PyMuPDF block 序号，用于段落级聚合）
+    # 原文样式（用于译文复现标题/强调层级）
+    font_name: str = ""
+    bold: bool = False
+    italic: bool = False
+    serif: bool = False
+    color: int = 0      # sRGB（PyMuPDF span["color"]）
     # 运行时由主线程填充
     content_rect: Optional[QRectF] = field(default=None)
 
@@ -38,6 +44,8 @@ class PdfTextExtractor(QObject):
     主线程槽函数中比对 doc_id，丢弃过期结果。
     """
     page_ready = Signal(int, list, int)   # page_num, spans, doc_id
+    # page_num, [(x0,y0,x1,y1)], doc_id —— 图片/矢量图（表格线）区域
+    obstacles_ready = Signal(int, list, int)
     all_ready = Signal(int)               # doc_id
     error = Signal(str, int)              # message, doc_id
 
@@ -96,6 +104,9 @@ class _ExtractWorker(QRunnable):
                     for line in block["lines"]:
                         for span in line["spans"]:
                             bbox = span["bbox"]
+                            fname = span.get("font", "") or ""
+                            flags = int(span.get("flags", 0) or 0)
+                            low = fname.lower()
                             spans.append(TextSpan(
                                 page=i,
                                 text=span["text"],
@@ -105,10 +116,48 @@ class _ExtractWorker(QRunnable):
                                 pdf_height=bbox[3] - bbox[1],
                                 font_size=span["size"],
                                 block_id=block_idx,
+                                font_name=fname,
+                                # PyMuPDF flags: bit1=italic, bit2=serif, bit4=bold
+                                bold=bool(flags & 16) or "bold" in low,
+                                italic=(
+                                    bool(flags & 2)
+                                    or "italic" in low
+                                    or "oblique" in low
+                                ),
+                                serif=bool(flags & 4),
+                                color=int(span.get("color", 0) or 0),
                             ))
+
+                # ── 图元障碍：图片块 + 矢量图（表格线/图框）──
+                # 供渲染层「极小字合并」避让：合并块遇到图元就断开，
+                # 避免把表格/图区域吞进文本块里。
+                obstacles = []
+                for block in blocks:
+                    if block.get("type") != 1:
+                        continue
+                    bb = block.get("bbox")
+                    if not bb:
+                        continue
+                    if (bb[2] - bb[0]) * (bb[3] - bb[1]) > 400:
+                        obstacles.append(tuple(bb))
+                try:
+                    for d in page.get_drawings():
+                        r = d.get("rect")
+                        if r is None:
+                            continue
+                        w, h = r.width, r.height
+                        # 忽略极小的装饰点；长而细的表格线必须保留
+                        if max(w, h) < 8 and w * h < 100:
+                            continue
+                        obstacles.append((r.x0, r.y0, r.x1, r.y1))
+                except Exception:
+                    pass
 
                 if self.extractor.is_valid(self.doc_id):
                     self.extractor.page_ready.emit(i, spans, self.doc_id)
+                    self.extractor.obstacles_ready.emit(
+                        i, obstacles, self.doc_id
+                    )
 
             doc.close()
             if self.extractor.is_valid(self.doc_id):

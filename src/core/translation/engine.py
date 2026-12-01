@@ -136,6 +136,17 @@ _ENGINE_SPECS: dict[str, tuple[str, dict[str, str]]] = {
         "ClaudeCode",
         {"claude_code_model": "model"},
     ),
+    # 内置引擎：复用 pdf2zh-next 的 OpenAI 引擎，base_url 由 local_engine
+    # 单例动态提供（首次翻译前赋值）。api_key 必须是非空占位值——
+    # 实测 openai SDK 传 None/'' 都会抛 "Missing credentials"。
+    "local": (
+        "OpenAI",
+        {
+            "openai_model": "model",
+            "openai_api_key": "api_key",
+            "openai_base_url": "base_url",
+        },
+    ),
 }
 
 
@@ -243,6 +254,24 @@ class TranslationEngine:
         #    而不是报错终止。对正常 PDF 无任何影响（仅在误判时生效）。
         settings.pdf.auto_enable_ocr_workaround = True
 
+        # -- 关闭 BabelDOC 首页顶部的仓库推广文字 --
+        #    BabelDOC 默认 watermark_output_mode="watermarked"，会在译文首页
+        #    顶部插入一段 6pt 小字（"本文档由 funstory.ai 的开源 PDF 翻译库
+        #    BabelDOC ... 欢迎 star 和关注"）。pdf2zh_next 官方支持
+        #    watermarked / no_watermark / both（CLI: --watermark-output-mode）。
+        #    注意：no_watermark 会让 BabelDOC 给输出文件名加上 ".no_watermark"
+        #    （如 xxx.no_watermark.zh.mono.pdf）；本项目历史记录按
+        #    ".zh.mono.pdf" 后缀分组，仍能正确识别，显示名由 _clean_name()
+        #    剥掉该标记，其余链路无需改动。
+        #    兼容旧版 pdf2zh-next：若 settings.pdf 无此字段，仅告警不中断翻译。
+        try:
+            settings.pdf.watermark_output_mode = "no_watermark"
+        except Exception:
+            logger.warning(
+                "pdf2zh_next 不支持 watermark_output_mode（版本过旧），"
+                "译文首页仍会带 BabelDOC 推广文字"
+            )
+
         # -- 翻译引擎设置 --
         # 关键点：pdf2zh_next 的 translate_engine_settings 是带判别字段
         # (translate_engine_type) 的联合类型，必须为所选引擎创建**对应类型**的
@@ -295,9 +324,25 @@ class TranslationEngine:
         :param output_dir: 输出目录（默认 pdf2zh-next 使用当前 CWD）
         """
         self._ensure_loaded()
-        settings = self.build_settings(task, output_dir=output_dir)
+
+        # 内置引擎：按需启动 llama-server，把动态 URL 注入任务（不修改外部传入的 task）。
+        # 整篇 PDF 翻译期间占着 1 个活跃引用，结束/出错后释放，空闲计时开始。
+        local_engine = None
+        if task.translator.lower() == "local":
+            from dataclasses import replace
+            from src.core.local_engine import get_local_engine
+
+            local_engine = get_local_engine()
+            base_url = local_engine.acquire()
+            task = replace(
+                task,
+                base_url=base_url.rstrip("/") + "/",
+                model=task.model or "hy-mt3-1.8b",
+                api_key=task.api_key or "dummy",   # openai SDK 要求非空；llama-server 忽略
+            )
 
         try:
+            settings = self.build_settings(task, output_dir=output_dir)
             async for raw_event in self._do_translate_async_stream(settings, task.input_pdf):
                 event_type = raw_event.get("type", "")
 
@@ -372,3 +417,6 @@ class TranslationEngine:
             if signals:
                 signals.error_occurred.emit(ev)
             yield ev
+        finally:
+            if local_engine is not None:
+                local_engine.release()   # 翻译结束，开始空闲计时（超时杀进程释放显存）

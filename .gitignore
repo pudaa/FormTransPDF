@@ -35,6 +35,21 @@ nuitka-crash-report.xml
 nuitka-error.txt
 nuitka-out.txt
 
+# ── 本地探测 / 实验产物（含 llama.cpp 二进制与模型，超过 1 GB）──
+# 打包时 NSIS 会从这里取 llama-bin，但它不进版本库：
+# 需要的人自行下载 llama.cpp 发行包解压到 _probe/llama-bin/。
+_probe/
+
+# ── 安装包构建产物（安装包本身约 300 MB，通过 GitHub Release 分发）──
+installer/output/
+installer/*-acp.nsi
+installer/*-bom.nsi
+installer/*-build.nsi
+
+# ── 内置翻译引擎模型（GGUF 动辄 1 GB 以上）──
+models/
+*.gguf
+
 # ── 测试 / 静态分析缓存 ──
 .pytest_cache/
 .mypy_cache/

@@ -633,6 +633,10 @@ class HistoryPanel(QWidget):
 
 def _clean_name(base: str) -> str:
     """去掉常见的后缀，使文件名更干净"""
+    # BabelDOC 关闭水印后输出文件名会带 ".no_watermark" 标记，只是生成参数，
+    # 不展示给用户。分组仍按原始 base 进行，这里仅影响显示名。
+    if base.endswith(".no_watermark"):
+        base = base[: -len(".no_watermark")]
     for suffix in [".zh", ".en", ".ja", "-zh", "-en"]:
         if base.endswith(suffix):
             base = base[:-len(suffix)]

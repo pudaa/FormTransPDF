@@ -98,6 +98,10 @@ $NuitkaArgs = @(
     "--enable-plugin=multiprocessing"       # multiprocessing 支持
     "--windows-icon-from-ico=$IconFile"     # 应用程序图标
     "--product-version=$AppVersion"         # 产品版本（供 {VERSION} 占位符展开）
+    "--file-version=$AppVersion"            # 文件版本（资源管理器"详细信息"里显示）
+    "--product-name=$AppName"               # 产品名称
+    "--file-description=$AppName"           # 文件描述（不含空格，避免参数被拆开）
+    "--company-name=FormTransPDF"           # 发布者（exe 属性里显示，不能为空）
     "--assume-yes-for-downloads"            # 自动同意下载缺失的外部工具（如 MinGW64），避免交互提示被吞导致挂起
     "--include-data-dir=src/resources=resources"  # 资源文件（数据根=resources，与 app.py/_get_data_path 一致）
     "--follow-import-to=src"                # 跟踪项目自身模块
@@ -183,7 +187,7 @@ $NuitkaArgs = @(
     "--no-prefer-source-code"               # 使用预编译 .pyd，避免重编译 C 扩展
     "--output-dir=$OutputDir"
     "--output-filename=$AppName.exe"         # 指定输出文件名
-    "--jobs=1"                              # 串行编译（最保险，避免内存不足）
+    "--jobs=4"                              # 4 路并行（16GB 内存下的折中；OOM 时改回 1-2）
     "--low-memory"                          # 降低内存使用（pymupdf 的 mupdf 模块 C 文件 107MB，cc1 编译需 4-6GB）
     $EntryPoint
 )

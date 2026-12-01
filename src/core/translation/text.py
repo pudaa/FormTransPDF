@@ -57,6 +57,11 @@ NATIVE_TRANSLATOR_DEFAULTS: dict[str, str] = {
     "google": "https://translate.google.com/m",
 }
 
+# 内置引擎（llama.cpp 直读 GGUF）：端点由 local_engine 单例动态提供，
+# 这里放占位值只为让 normalize_translation_profile 有 base_url。
+LOCAL_TRANSLATOR_KEY = "local"
+LOCAL_PLACEHOLDER_URL = "http://127.0.0.1:0/v1"
+
 
 DEFAULT_FALLBACK_MODEL = {
     "openai": "gpt-4o-mini",
@@ -262,6 +267,47 @@ def _build_system_prompt(
     return prompt
 
 
+def _local_payload(
+    text: str,
+    source_lang: str,
+    target_lang: str,
+    context: str = "",
+    *,
+    is_heading: bool = False,
+    glossary: str = "",
+) -> dict:
+    """构造 Hy-MT3 内置引擎的请求体。
+
+    与通用 LLM 的关键差异（官方模型卡实测结论）：
+    - 模型**没有默认 system_prompt**，所有指令放 user 消息；
+    - 官方推荐采样参数：temperature 0.7 / top_p 0.6 / top_k 20 /
+      repetition_penalty 1.05（不是通用服务的 0.2）；
+    - 保留项目原有的"引用标记不译 + 术语表"约束，融进 user 指令。
+    """
+    lang = _language_name(target_lang)
+    instruction = (
+        f"将以下文本翻译为{lang}，注意只需要输出翻译后的结果，不要额外解释。"
+        "公式、变量、数字、单位、引用标记（如 [12]、(Smith et al., 2020)、Fig. 3）"
+        "保持原样不译；专业术语按学界通用译法。"
+    )
+    if is_heading:
+        instruction += "当前文本是章节标题，译文应简洁凝练。"
+    glossary = (glossary or "").strip()
+    if glossary:
+        instruction += "\n术语表（必须严格遵守）：\n" + glossary
+    user = _build_user_content(text, context)
+    return {
+        # llama-server 的 OpenAI 兼容接口要求 model 字段（本地单模型，值随意）
+        "model": "local-model",
+        "messages": [{"role": "user", "content": f"{instruction}\n\n{user}"}],
+        "temperature": 0.7,
+        "top_p": 0.6,
+        "top_k": 20,
+        "repeat_penalty": 1.05,
+        "max_tokens": 4096,
+    }
+
+
 def _build_user_content(text: str, context: str = "") -> str:
     """组装用户消息；前文语境放在 <context> 块中并声明不译。"""
     ctx = (context or "").strip()
@@ -323,9 +369,15 @@ _BATCH_SEP_RE = re.compile(r"<<<<(\d+)>>>>")
 
 
 def supports_batch(profile: Mapping[str, str] | TextTranslationProfile) -> bool:
-    """该翻译服务是否支持批量接口（原生网页通道与 DeepL 不支持）。"""
+    """该翻译服务是否支持批量接口（原生网页通道与 DeepL 不支持）。
+
+    内置引擎（local）默认关闭批量：1.8B 对 `<<<<n>>>>` 编号格式的遵守度
+    未实测，走逐段翻译更稳（有 scheduler 的并发与重试兜底）。
+    """
     t = _profile_get(profile, "translator").lower()
-    return t not in NATIVE_TRANSLATOR_DEFAULTS and t != "deepl"
+    if t in NATIVE_TRANSLATOR_DEFAULTS or t in ("deepl", LOCAL_TRANSLATOR_KEY):
+        return False
+    return True
 
 
 async def translate_batch(
@@ -403,31 +455,47 @@ def _translate_text_sync(
             f"当前服务「{translator}」不支持即时翻译。"
         )
 
-    endpoint = _resolve_endpoint(translator, profile.base_url)
-    payload = {
-        "model": profile.model.strip() or DEFAULT_FALLBACK_MODEL.get(
-            translator, "gpt-4o-mini"
-        ),
-        "temperature": 0.2,
-        "messages": [
-            {
-                "role": "system",
-                "content": _build_system_prompt(
-                    source_lang, target_lang,
-                    is_heading=is_heading, glossary=profile.glossary,
-                ),
-            },
-            {"role": "user", "content": _build_user_content(text, context)},
-        ],
-    }
+    # 内置引擎：按需启动、拿动态端点，用官方 prompt/采样参数
+    if translator == LOCAL_TRANSLATOR_KEY:
+        from src.core.local_engine import get_local_engine
 
-    try:
-        data = _post_chat_completion(endpoint, _build_headers(profile), payload)
-    except TextTranslationError:
-        raise
-    except requests.exceptions.RequestException as exc:
-        reason = getattr(exc, "reason", None) or exc
-        raise TextTranslationError(f"翻译请求失败：{reason}") from exc
+        engine = get_local_engine()
+        try:
+            base_url = engine.acquire()          # 首次会加载模型（1-3 秒）
+            payload = _local_payload(
+                text, source_lang, target_lang, context,
+                is_heading=is_heading, glossary=profile.glossary,
+            )
+            data = _post_chat_completion(
+                f"{base_url.rstrip('/')}/chat/completions", {}, payload
+            )
+        finally:
+            engine.release()                     # 活跃计数归零，开始空闲计时
+    else:
+        endpoint = _resolve_endpoint(translator, profile.base_url)
+        payload = {
+            "model": profile.model.strip() or DEFAULT_FALLBACK_MODEL.get(
+                translator, "gpt-4o-mini"
+            ),
+            "temperature": 0.2,
+            "messages": [
+                {
+                    "role": "system",
+                    "content": _build_system_prompt(
+                        source_lang, target_lang,
+                        is_heading=is_heading, glossary=profile.glossary,
+                    ),
+                },
+                {"role": "user", "content": _build_user_content(text, context)},
+            ],
+        }
+        try:
+            data = _post_chat_completion(endpoint, _build_headers(profile), payload)
+        except TextTranslationError:
+            raise
+        except requests.exceptions.RequestException as exc:
+            reason = getattr(exc, "reason", None) or exc
+            raise TextTranslationError(f"翻译请求失败：{reason}") from exc
 
     translated = _extract_text(data)
     if not translated.strip():
@@ -581,6 +649,8 @@ def _resolve_endpoint(translator: str, base_url: str) -> str:
 
 
 def _default_base_url(translator: str) -> str:
+    if translator == LOCAL_TRANSLATOR_KEY:
+        return LOCAL_PLACEHOLDER_URL
     return NATIVE_TRANSLATOR_DEFAULTS.get(translator, OPENAI_COMPATIBLE_DEFAULTS.get(translator, ""))
 
 

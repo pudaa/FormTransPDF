@@ -51,6 +51,14 @@ class FormTransPDFApp(QApplication):
         self.setApplicationVersion(__version__)
         self.setOrganizationName("FormTransPDF")
 
+        # ── 旧版数据迁移：%USERPROFILE%\FormTransPDF → %LOCALAPPDATA%\FormTransPDF ──
+        # 必须在任何 output_dir()/models_dir() 调用之前执行，否则历史记录会是空的。
+        try:
+            from src.core.paths import migrate_legacy_data
+            migrate_legacy_data()
+        except Exception:  # noqa: BLE001 - 迁移失败不应阻止启动
+            pass
+
         # ── 应用图标 ──
         self._set_app_icon()
 

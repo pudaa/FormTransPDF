@@ -5,9 +5,20 @@ from __future__ import annotations
 from src.core.translation.records import (
     load_rough_sidecar,
     rough_cache_path,
+    rough_sources_from_sidecar,
     rough_translations_from_sidecar,
     save_rough_sidecar,
 )
+
+
+def test_sources_parsed_for_mismatch_guard():
+    """分段变化时用于逐段校验原文：只取有 src 的行，空 src 丢弃。"""
+    data = {"pages": {"0": [
+        {"i": 1, "src": "hello", "dst": "你好"},
+        {"i": 2, "src": "   ", "dst": "空"},
+        {"i": 3, "dst": "缺原文"},
+    ]}}
+    assert rough_sources_from_sidecar(data) == {(0, 1): "hello"}
 
 
 def test_path_naming(tmp_path):

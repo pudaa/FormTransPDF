@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import copy
 import itertools
 import re
 from dataclasses import dataclass, field
@@ -128,6 +129,11 @@ class CoverSegment:
     pdf_width: float
     pdf_height: float
     font_size: float               # 块内最大字号（pt）
+    # 原文样式（用于译文复现标题/强调层级）
+    bold: bool = False
+    italic: bool = False
+    serif: bool = False
+    color: int = 0                 # sRGB
     # 行级包围盒（PDF 坐标 (x0,y0,x1,y1)）：每行精确贴合原文文字范围，
     # 渲染时逐行白底 + 逐行流动换行 —— 解决"整段矩形白底不贴合原文"的瑕疵
     line_rects: list = field(default_factory=list)
@@ -156,6 +162,10 @@ class _LineInfo:
     x1: float
     y1: float
     font_size: float
+    bold: bool = False
+    italic: bool = False
+    serif: bool = False
+    color: int = 0
 
 
 @dataclass
@@ -168,6 +178,10 @@ class _LineAcc:
     x1: float
     y1: float
     font_size: float
+    bold: bool = False
+    italic: bool = False
+    serif: bool = False
+    color: int = 0
 
 
 def _ends_with_hyphen(text: str) -> bool:
@@ -177,6 +191,117 @@ def _ends_with_hyphen(text: str) -> bool:
 def _first_word_has_hyphen(text: str) -> bool:
     first = text.split(" ", 1)[0]
     return first.endswith(_HYPHENS) or any(h in first for h in _HYPHENS)
+
+
+def _drop_contained_fragments(segments: list) -> list:
+    """丢弃被更大段 bbox 完全包含的碎片段。
+
+    PyMuPDF 会把同一行里的个别词拆成独立 block（典型：图表标注、断词、
+    上下标），它们与所在栏的整段同 y、x 落在整段范围内。不清理的话，
+    渲染时碎片段与整段叠在同一位置，看起来就是「正文重叠」。
+    碎片段的原文区域本来就被整段白底覆盖，丢弃不会漏原文。
+    """
+    n = len(segments)
+    if n < 2:
+        return segments
+    keep = []
+    for i, s in enumerate(segments):
+        area = max(1.0, s.pdf_width * s.pdf_height)
+        contained = False
+        for j, o in enumerate(segments):
+            if i == j:
+                continue
+            if (o.pdf_width * o.pdf_height) < area * 1.5:
+                continue
+            if (o.pdf_x <= s.pdf_x + 1.0
+                    and o.pdf_y <= s.pdf_y + 1.0
+                    and o.pdf_x + o.pdf_width >= s.pdf_x + s.pdf_width - 1.0
+                    and o.pdf_y + o.pdf_height >= s.pdf_y + s.pdf_height - 1.0):
+                contained = True
+                break
+        if not contained:
+            keep.append(s)
+    return keep
+
+
+def _detect_column_gaps(spans: list, pw: float, ph: float) -> list[float]:
+    """用 span 的 x 投影找**所有**栏沟中心（x 升序），支持 2/3/4/N 栏。
+
+    只看页面中部（y 28%~92%），排除标题/摘要/页脚；差分数组 O(span 数+页宽)。
+    沟宽阈值 8px：4 栏以上页面的栏沟会明显变窄。
+    最后校验每栏至少 2 个 span，避免把图区域的大片空白误判成栏沟。
+    """
+    if pw <= 0 or ph <= 0:
+        return []
+    width = int(pw) + 2
+    diff = [0] * width
+    for s in spans:
+        if not (ph * 0.28 <= s.pdf_y <= ph * 0.92):
+            continue
+        a = max(0, int(s.pdf_x))
+        b = min(int(pw), int(s.pdf_x + s.pdf_width))
+        if b > a:
+            diff[a] += 1
+            diff[b] -= 1
+
+    cover = [0] * width
+    cur = 0
+    for i in range(width):
+        cur += diff[i]
+        cover[i] = cur
+
+    lo, hi = int(pw * 0.08), int(pw * 0.92)
+    gaps: list[float] = []
+    run = 0
+    for i in range(lo, hi):
+        if cover[i] == 0:
+            run += 1
+        else:
+            if run >= 8:
+                gaps.append(i - run / 2.0)
+            run = 0
+    if run >= 8:
+        gaps.append(hi - run / 2.0)
+    if not gaps:
+        return []
+
+    # 每栏至少 2 个 span，否则不认为是多栏（可能是图/表造成的假空白）
+    bounds = [0.0, *gaps, pw + 1.0]
+    counts = [0] * (len(bounds) - 1)
+    for s in spans:
+        cx = s.pdf_x + s.pdf_width / 2
+        for k in range(len(counts)):
+            if bounds[k] <= cx < bounds[k + 1]:
+                counts[k] += 1
+                break
+    if any(c < 2 for c in counts):
+        return []
+    return gaps
+
+
+def _split_cross_column_spans(spans: list, pw: float, ph: float) -> list:
+    """按栏沟把 span 归栏，重编 `block_id`，支持 N 栏。
+
+    PyMuPDF 常把多栏文字合进同一 block：段 bbox 横跨栏沟 → 译文穿栏、
+    白底盖邻栏、碰撞边界把邻段压碎。这里在聚合前按 span 中心归栏：
+    第 1 栏保留原 `block_id`，第 k 栏用 `k*100000 + id` —— 排序后
+    从左到右逐栏排列，正好是多栏阅读顺序。
+    """
+    gaps = _detect_column_gaps(spans, pw, ph)
+    if not gaps:
+        return spans
+
+    out = []
+    for s in spans:
+        cx = s.pdf_x + s.pdf_width / 2
+        col = sum(1 for g in gaps if cx >= g)
+        if col == 0:
+            out.append(s)  # 第一栏保留原 id，维持原 block 顺序
+        else:
+            s2 = copy.copy(s)
+            s2.block_id = col * 100_000 + getattr(s, "block_id", 0)
+            out.append(s2)
+    return out
 
 
 def build_segments(spans: list, page_size: tuple | None = None) -> list[CoverSegment]:
@@ -193,12 +318,17 @@ def build_segments(spans: list, page_size: tuple | None = None) -> list[CoverSeg
     if not spans:
         return []
 
-    spans.sort(key=lambda s: (getattr(s, "block_id", 0), s.pdf_y, s.pdf_x))
-
     pw: float | None = None
     ph: float | None = None
     if page_size and len(page_size) == 2:
         pw, ph = float(page_size[0]), float(page_size[1])
+
+    # 跨栏 block 先按栏沟拆开，再聚合 —— 否则段 bbox 横跨两栏，
+    # 后面的 reflow / 碰撞 / 白底全部会跨栏。
+    if pw is not None and ph is not None:
+        spans = _split_cross_column_spans(spans, pw, ph)
+
+    spans.sort(key=lambda s: (getattr(s, "block_id", 0), s.pdf_y, s.pdf_x))
 
     in_refs = False  # 命中 References 标题后，本页其后所有段跳过
     segments: list[CoverSegment] = []
@@ -233,7 +363,8 @@ def build_segments(spans: list, page_size: tuple | None = None) -> list[CoverSeg
                 if pw is not None and ph is not None and _in_margin_band(seg, pw, ph):
                     continue
                 segments.append(seg)
-    return segments
+    # 清理被整段 bbox 包含的行内碎片（同 y 叠字的主因）
+    return _drop_contained_fragments(segments)
 
 
 def _split_block_lines(lines: list[_LineInfo]) -> list[tuple[int, int]]:
@@ -321,12 +452,20 @@ def _build_lines(spans) -> list[_LineInfo]:
                 last.x1 = max(last.x1, sp.pdf_x + sp.pdf_width)
                 last.y1 = max(last.y1, sp.pdf_y + sp.pdf_height)
                 last.font_size = max(last.font_size, sp.font_size)
+                # 行内任一 span 加粗/斜体即按强调处理（标题行通常整行一致）
+                last.bold = last.bold or getattr(sp, "bold", False)
+                last.italic = last.italic or getattr(sp, "italic", False)
+                last.serif = last.serif or getattr(sp, "serif", False)
                 continue
         accs.append(_LineAcc(
             page=sp.page, spans=[sp],
             x0=sp.pdf_x, y0=sp.pdf_y,
             x1=sp.pdf_x + sp.pdf_width, y1=sp.pdf_y + sp.pdf_height,
             font_size=sp.font_size,
+            bold=getattr(sp, "bold", False),
+            italic=getattr(sp, "italic", False),
+            serif=getattr(sp, "serif", False),
+            color=getattr(sp, "color", 0),
         ))
 
     lines: list[_LineInfo] = []
@@ -345,6 +484,8 @@ def _build_lines(spans) -> list[_LineInfo]:
             page=acc.page, text=text,
             x0=acc.x0, y0=acc.y0, x1=acc.x1, y1=acc.y1,
             font_size=acc.font_size,
+            bold=acc.bold, italic=acc.italic, serif=acc.serif,
+            color=acc.color,
         ))
     return lines
 
@@ -395,6 +536,8 @@ def _segment_from_lines(lines: list[_LineInfo], text: str) -> CoverSegment:
     y0 = min(ln.y0 for ln in lines)
     x1 = max(ln.x1 for ln in lines)
     y1 = max(ln.y1 for ln in lines)
+    # 段级样式取「多数行」：避免段内个别粗体词把整段变粗
+    half = len(lines) / 2.0
     return CoverSegment(
         page=lines[0].page,
         text=text,
@@ -403,6 +546,10 @@ def _segment_from_lines(lines: list[_LineInfo], text: str) -> CoverSegment:
         pdf_width=x1 - x0,
         pdf_height=y1 - y0,
         font_size=max(ln.font_size for ln in lines),
+        bold=sum(1 for ln in lines if ln.bold) > half,
+        italic=sum(1 for ln in lines if ln.italic) > half,
+        serif=sum(1 for ln in lines if ln.serif) > half,
+        color=lines[0].color,
         line_rects=[(ln.x0, ln.y0, ln.x1, ln.y1) for ln in lines],
         line_texts=[ln.text for ln in lines],
     )

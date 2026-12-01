@@ -22,7 +22,15 @@ try:
     from PySide6 import shiboken6  # pip 安装的 PySide6 通常在此
 except ImportError:  # conda 安装的 PySide6 把 shiboken6 作为顶层包
     import shiboken6
-from PySide6.QtCore import QEvent, Qt, QSettings, QVariantAnimation
+from PySide6.QtCore import (
+    QEvent,
+    QSettings,
+    QThread,
+    QTimer,
+    Qt,
+    QVariantAnimation,
+    Signal,
+)
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
@@ -44,6 +52,7 @@ from src.core.translation.records import (
     compute_source_fingerprint,
     load_rough_sidecar,
     rough_cache_path,
+    rough_sources_from_sidecar,
     rough_translations_from_sidecar,
     save_rough_sidecar,
 )
@@ -71,6 +80,22 @@ logger = logging.getLogger(__name__)
 # 输出目录（打包兼容）
 # ═══════════════════════════════════════════════════════════════
 
+class _UpdateCheckThread(QThread):
+    """后台检查 GitHub 新版本，避免阻塞界面启动。"""
+
+    found = Signal(object)   # ReleaseInfo | None
+    failed = Signal(str)
+
+    def run(self) -> None:  # noqa: D102
+        try:
+            from src import __version__
+            from src.core.updater import check_update
+
+            self.found.emit(check_update(__version__))
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+
+
 def _is_frozen() -> bool:
     """检测当前是否为打包（冻结）模式。
 
@@ -95,18 +120,15 @@ def _is_frozen() -> bool:
 
 
 def _get_output_dir() -> Path:
-    """获取翻译输出目录。
+    """获取翻译输出目录（同时是历史记录的来源）。
 
-    - 开发模式：项目根目录下的 output/
-    - 打包模式（PyInstaller/Nuitka）：用户主目录下的 FormTransPDF/output/
+    统一走 src/core/paths.output_dir()：
+    - 打包模式：%LOCALAPPDATA%\\FormTransPDF\\output
+    - 开发模式：项目根 output/
     """
-    if _is_frozen():
-        base = Path.home() / "FormTransPDF" / "output"
-    else:
-        # src/ui/windows/main_window.py → 上四级即项目根目录
-        base = Path(__file__).resolve().parents[3] / "output"
-    base.mkdir(parents=True, exist_ok=True)
-    return base
+    from src.core.paths import output_dir
+
+    return output_dir()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -180,6 +202,7 @@ class MainWindow(
         self._history.refresh()  # 启动时扫描已有记录
         self.setAcceptDrops(True)
         self._start_engine_load()
+        self._schedule_update_check()
 
     def closeEvent(self, event) -> None:
         """窗口关闭前清理：断开 PDF 查看器的视口跟踪信号并卸载文档。
@@ -187,9 +210,17 @@ class MainWindow(
         避免窗口销毁过程中 QPdfView 触发 resize/滚动等信号时，
         _on_viewport_changed 访问到已被 Qt 删除的 QPdfDocument，
         抛出 RuntimeError: Internal C++ object already deleted。
+
+        同时关闭内置翻译引擎：确保 llama-server 子进程被回收，
+        不留孤儿进程占显存（老大需求：不翻译时显存占用为零）。
         """
         if hasattr(self, "_viewer"):
             self._viewer.shutdown()
+        try:
+            from src.core.local_engine import get_local_engine
+            get_local_engine().shutdown()
+        except Exception:  # noqa: BLE001 - 退出清理失败不应阻止窗口关闭
+            pass
         super().closeEvent(event)
 
     # ═══════════════════════════════════════════════════════════
@@ -475,6 +506,17 @@ class MainWindow(
             "background: transparent; padding: 0 8px;"
         )
         layout.addWidget(brand)
+
+        # 更新提示按钮：默认隐藏，自动检查到新版本才出现。
+        # 放在品牌名右侧（左侧栏空间紧张，不放那里）。图标随主题色自动换色。
+        self._update_btn, self._update_icon_filter = self._make_tool_icon_btn(
+            "update", "发现新版本", width=28
+        )
+        self._update_btn.setVisible(False)
+        self._update_btn.clicked.connect(self._show_update_dialog)
+        layout.addWidget(self._update_btn)
+        self._latest_release = None
+
         layout.addStretch()
 
         # 缩放
@@ -555,6 +597,58 @@ class MainWindow(
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setToolTip(tooltip)
         return btn
+
+    # ── 版本更新检查 ─────────────────────────────────────────
+
+    def _schedule_update_check(self) -> None:
+        """启动 3 秒后静默检查更新，不打扰启动过程。"""
+        QTimer.singleShot(3000, self._check_update_quiet)
+
+    def _check_update_quiet(self) -> None:
+        self._update_thread = _UpdateCheckThread(self)
+        self._update_thread.found.connect(self._on_update_found)
+        self._update_thread.failed.connect(
+            lambda msg: logger.debug("检查更新失败：%s", msg)
+        )
+        self._update_thread.start()
+
+    def _on_update_found(self, rel) -> None:
+        """有更新才显示按钮；没有就保持隐藏。"""
+        self._latest_release = rel
+        if rel is None:
+            self._update_btn.setVisible(False)
+            return
+        self._update_btn.setVisible(True)
+        self._update_btn.setToolTip(f"发现新版本 v{rel.version}，点击查看")
+
+    def _show_update_dialog(self) -> None:
+        rel = getattr(self, "_latest_release", None)
+        if rel is None:
+            return
+        from src import __version__
+
+        notes = (rel.notes or "").strip()
+        if len(notes) > 600:
+            notes = notes[:600] + "…"
+        box = QMessageBox(self)
+        box.setWindowTitle("发现新版本")
+        box.setIcon(QMessageBox.Icon.Information)
+        box.setText(f"<b>v{rel.version}</b> 可用（当前 v{__version__}）")
+        box.setInformativeText(notes or "该版本没有提供更新说明。")
+        download_btn = box.addButton("前往下载", QMessageBox.ButtonRole.AcceptRole)
+        box.addButton("稍后", QMessageBox.ButtonRole.RejectRole)
+        box.exec()
+        if box.clickedButton() is download_btn:
+            self._open_release_page(rel)
+
+    def _open_release_page(self, rel) -> None:
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+
+        url = rel.asset_url.rsplit("/", 1)[0] if rel.asset_url else ""
+        QDesktopServices.openUrl(
+            QUrl(url or "https://github.com/pudaa/FormTransPDF/releases/latest")
+        )
 
     def _make_tool_icon_btn(self, icon_name: str, tooltip: str, width: int = 32):
         """创建带主题色 SVG 图标的工具栏按钮（hover 自动反色切换）。
@@ -1100,7 +1194,10 @@ class MainWindow(
             translations = rough_translations_from_sidecar(data)
             if not translations:
                 return 0
-            applied = self._viewer.apply_rough_translations(translations)
+            # 分段/列切分变化会让 (page, idx) 指向别的段：带上原文逐段校验，
+            # 不一致就跳过（宁可重译，不把译文贴错段）。
+            sources = rough_sources_from_sidecar(data)
+            applied = self._viewer.apply_rough_translations(translations, sources)
             if applied:
                 logger.info("命中历史粗译: %d 段", applied)
             return applied
