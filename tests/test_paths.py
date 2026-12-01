@@ -73,6 +73,48 @@ def test_migrate_does_not_overwrite_existing(tmp_path, monkeypatch):
 
     paths.migrate_legacy_data()
 
-    # 新位置已有数据，不应被旧数据覆盖或混合
-    assert (local / "FormTransPDF" / "output" / "new.pdf").exists()
-    assert not (local / "FormTransPDF" / "output" / "old.pdf").exists()
+    # 同名冲突时保留新位置原件，同时把不冲突的旧文件合并过来
+    assert (local / "FormTransPDF" / "output" / "new.pdf").read_bytes() == b"new"
+    assert (local / "FormTransPDF" / "output" / "old.pdf").read_bytes() == b"old"
+
+
+def test_migrate_into_existing_empty_dir(tmp_path, monkeypatch):
+    """回归测试：目标目录已被 mkdir 出来（空目录）时，迁移仍须生效。
+
+    旧实现用 "dst.exists() 就跳过"，导致 output_dir() 提前建出的空目录
+    把整次迁移挡掉，用户历史记录一直为空。
+    """
+    monkeypatch.setattr(paths, "is_frozen", lambda: True)
+    legacy = tmp_path / "legacy_home"
+    local = tmp_path / "Local"
+    monkeypatch.setattr(paths, "legacy_data_dir", lambda: legacy)
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+
+    (legacy / "output").mkdir(parents=True)
+    (legacy / "output" / "a.zh.dual.pdf").write_bytes(b"x")
+    (legacy / "output" / "a.zh.mono.pdf").write_bytes(b"y")
+    # 模拟 output_dir() 已经把目标目录建出来（空）
+    (local / "FormTransPDF" / "output").mkdir(parents=True)
+
+    paths.migrate_legacy_data()
+
+    dst = local / "FormTransPDF" / "output"
+    assert (dst / "a.zh.dual.pdf").exists()
+    assert (dst / "a.zh.mono.pdf").exists()
+
+
+def test_migrate_merges_subdirectory(tmp_path, monkeypatch):
+    """rough_cache 这类子目录也要合并过去。"""
+    monkeypatch.setattr(paths, "is_frozen", lambda: True)
+    legacy = tmp_path / "legacy_home"
+    local = tmp_path / "Local"
+    monkeypatch.setattr(paths, "legacy_data_dir", lambda: legacy)
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+
+    (legacy / "output" / "rough_cache").mkdir(parents=True)
+    (legacy / "output" / "rough_cache" / "x.rough.json").write_text("{}", encoding="utf-8")
+    (local / "FormTransPDF" / "output").mkdir(parents=True)
+
+    paths.migrate_legacy_data()
+
+    assert (local / "FormTransPDF" / "output" / "rough_cache" / "x.rough.json").exists()

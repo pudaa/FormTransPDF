@@ -71,8 +71,9 @@ def legacy_data_dir() -> Path:
 def migrate_legacy_data() -> None:
     """把旧目录下的 output/ 与 models/ 搬到新位置。
 
-    只在新位置不存在对应子目录时迁移，避免覆盖用户新数据。
-    同盘（C:）时 rename 是瞬时的；跨盘自动退化为 copytree。
+    目标目录已存在时（例如 output_dir() 提前 mkdir 出了空目录），
+    改为逐项合并、不覆盖同名文件——之前用 "dst.exists() 就跳过" 的写法，
+    导致空目录把整次迁移挡掉，用户历史记录一直是空的。
     """
     if not is_frozen():
         return
@@ -84,14 +85,35 @@ def migrate_legacy_data() -> None:
     for sub in ("output", "models"):
         src = old / sub
         dst = new / sub
-        if not src.exists() or dst.exists():
+        if not src.exists():
             continue
         try:
             new.mkdir(parents=True, exist_ok=True)
-            try:
-                src.rename(dst)          # 同盘：瞬间
-            except OSError:
-                shutil.move(str(src), str(dst))   # 跨盘：复制后删除
-            logger.info("已迁移旧数据：%s -> %s", src, dst)
+
+            # 目标不存在：整目录搬过去最快（同盘 rename 几乎瞬时）
+            if not dst.exists():
+                try:
+                    src.rename(dst)
+                except OSError:
+                    shutil.move(str(src), str(dst))
+                logger.info("已迁移旧数据：%s -> %s", src, dst)
+                continue
+
+            # 目标已存在：逐项合并，绝不覆盖用户已有文件
+            moved = 0
+            for item in src.iterdir():
+                target = dst / item.name
+                if target.exists():
+                    continue
+                try:
+                    if item.is_dir():
+                        shutil.copytree(item, target)
+                    else:
+                        shutil.copy2(item, target)
+                    moved += 1
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("迁移单项失败（%s）：%s", item, exc)
+            if moved:
+                logger.info("合并旧数据到 %s：新增 %d 项", dst, moved)
         except Exception as exc:  # noqa: BLE001 - 迁移失败不应阻止启动
             logger.warning("迁移旧数据失败（%s）：%s", src, exc)
