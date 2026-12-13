@@ -9,7 +9,7 @@
 设计约束：
 - 不 import PySide6 —— 可在无显示环境的 CI 中直接 pytest；
 - 翻译函数通过构造器注入（single_fn / batch_fn / can_batch_fn），
-  测试用假体替换，生产由 rough.RoughTranslator 适配层传入默认实现；
+  测试用假体替换，生产由 ui/services/rough_translator.py 的适配层传入默认实现；
 - 取消语义：调用方 cancel 掉承载 run() 的 asyncio.Task 即可，
   CancelledError 原样向上传播，统计回调不会在取消后误发。
 """

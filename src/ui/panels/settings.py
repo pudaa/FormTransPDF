@@ -4,7 +4,7 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt, QSettings, QThread, Signal
+from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QFormLayout,
@@ -17,7 +17,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
 )
 
-from src.core.signals import TranslationTask
+from src.core.events import TranslationTask
 from src.ui.base.icon_factory import accent_icon, svg_icon
 from src.ui.base.theme import Colors, DIVIDER_STYLE, _contrast_text, theme_manager
 
@@ -211,8 +211,8 @@ class ModelFetcher(QThread):
             payload = json.loads(resp.read().decode("utf-8", "replace"))
         return [m.get("id", "") for m in payload.get("data", []) if m.get("id")]
 
-SETTINGS_ORG = "FormTransPDF"
-SETTINGS_APP = "FormTransPDF"
+from src.core.config import SETTINGS_APP, SETTINGS_ORG  # noqa: F401  兼容旧导入路径
+from src.ui.services.config_store import ConfigStore
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -225,7 +225,7 @@ class SettingsPanel(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("settingsPanel")
-        self._qsettings = QSettings(SETTINGS_ORG, SETTINGS_APP)
+        self._config = ConfigStore()
         self._loading_settings = True  # 恢复期间抑制自动保存
         self._build_ui()
         self._restore_settings()
@@ -368,50 +368,45 @@ class SettingsPanel(QWidget):
 
     def _restore_settings(self) -> None:
         """从 QSettings 恢复上次配置"""
-        qs = self._qsettings
+        cfg = self._config
 
-        translator = qs.value("translator", "openai")
-        idx = self._translator_combo.findData(translator)
+        idx = self._translator_combo.findData(cfg.get_str("translator"))
         if idx >= 0:
             self._translator_combo.setCurrentIndex(idx)
 
-        self._api_key_input.setText(qs.value("api_key", ""))
+        self._api_key_input.setText(cfg.get_str("api_key"))
 
-        model = qs.value("model", "")
+        model = cfg.get_str("model")
         if model:
             self._model_combo.setCurrentText(model)
 
-        self._base_url_input.setText(qs.value("base_url", ""))
+        self._base_url_input.setText(cfg.get_str("base_url"))
 
-        lang_in = qs.value("lang_in", "en")
-        idx = self._lang_in_combo.findData(lang_in)
+        idx = self._lang_in_combo.findData(cfg.get_str("lang_in"))
         if idx >= 0:
             self._lang_in_combo.setCurrentIndex(idx)
 
-        lang_out = qs.value("lang_out", "zh")
-        idx = self._lang_out_combo.findData(lang_out)
+        idx = self._lang_out_combo.findData(cfg.get_str("lang_out"))
         if idx >= 0:
             self._lang_out_combo.setCurrentIndex(idx)
 
-        output_mode = qs.value("output_mode", None)
-        if output_mode is None:
-            # 兼容旧版本：粗糙翻译布局曾独立存储，现统一归并到「输出模式」
-            output_mode = qs.value("rough_layout", "dual")
-        idx = self._output_mode_combo.findData(output_mode)
+        # output_mode 的旧键回退（rough_layout）由 ConfigStore 统一处理
+        idx = self._output_mode_combo.findData(cfg.get_str("output_mode"))
         if idx >= 0:
             self._output_mode_combo.setCurrentIndex(idx)
 
     def save_settings(self) -> None:
         """持久化当前配置"""
-        qs = self._qsettings
-        qs.setValue("translator", self._translator_combo.currentData())
-        qs.setValue("api_key", self._api_key_input.text())
-        qs.setValue("model", self._model_combo.currentText())
-        qs.setValue("base_url", self._base_url_input.text())
-        qs.setValue("lang_in", self._lang_in_combo.currentData())
-        qs.setValue("lang_out", self._lang_out_combo.currentData())
-        qs.setValue("output_mode", self._output_mode_combo.currentData())
-        qs.sync()  # 立即落盘，防止异常退出丢失设置
+        self._config.set_many({
+            "translator": self._translator_combo.currentData(),
+            "api_key": self._api_key_input.text(),
+            "model": self._model_combo.currentText(),
+            "base_url": self._base_url_input.text(),
+            "lang_in": self._lang_in_combo.currentData(),
+            "lang_out": self._lang_out_combo.currentData(),
+            "output_mode": self._output_mode_combo.currentData(),
+        })
+        self._config.sync()  # 立即落盘，防止异常退出丢失设置
 
     def _auto_save(self, *_args) -> None:
         """设置变更时自动持久化（恢复期间不触发）。"""
@@ -607,7 +602,7 @@ class SettingsPanel(QWidget):
     def _load_model_cache(self, key: str) -> list[str]:
         """读取 QSettings 中缓存的模型列表（解析失败返回空）。"""
         import json
-        raw = self._qsettings.value(MODEL_CACHE_KEY_PREFIX + key, "")
+        raw = self._config.raw_get(MODEL_CACHE_KEY_PREFIX + key, "")
         if not raw:
             return []
         try:
@@ -618,7 +613,7 @@ class SettingsPanel(QWidget):
 
     def _save_model_cache(self, key: str, models: list[str]) -> None:
         import json
-        self._qsettings.setValue(
+        self._config.raw_set(
             MODEL_CACHE_KEY_PREFIX + key, json.dumps(models, ensure_ascii=False)
         )
 

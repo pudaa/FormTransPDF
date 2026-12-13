@@ -13,7 +13,7 @@ import threading
 from pathlib import Path
 from typing import AsyncIterator
 
-from ..signals import TranslationEvent, TranslationTask, TranslationSignals
+from ..events import EventSink, TranslationEvent, TranslationTask
 
 logger = logging.getLogger(__name__)
 
@@ -313,7 +313,7 @@ class TranslationEngine:
 
     # ------------------------------------------------------------------
     async def run(
-        self, task: TranslationTask, signals: TranslationSignals | None = None,
+        self, task: TranslationTask, signals: EventSink | None = None,
         output_dir: Path | None = None,
     ) -> AsyncIterator[TranslationEvent]:
         """

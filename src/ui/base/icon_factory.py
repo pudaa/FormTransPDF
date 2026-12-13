@@ -17,7 +17,6 @@ hover 金色背景上“隐身”。
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt
@@ -29,39 +28,10 @@ from src.ui.base.theme import theme_manager, _contrast_text
 
 
 def _data_root() -> Path:
-    """资源根目录：返回含 resources/ 子目录的那一级。
+    """资源根目录 —— 统一由 core.paths.resource_root() 提供（唯一实现）。"""
+    from src.core.paths import resource_root
 
-    探测顺序（不依赖 frozen/__compiled__ 标志，所有运行形态统一走同一套逻辑）：
-      1. PyInstaller: sys._MEIPASS（onefile/onedir 均指向解包根，spec 映射
-         resources/ 到该目录下）
-      2. 编译模块 __file__ 虚拟路径向上探测 —— Nuitka 官方文档 "Onefile:
-         Finding files" 推荐方式。注意 onefile 下 sys.executable 指向用户
-         启动的原始 exe 位置而非解压目录，不可依赖。开发模式下同样命中
-        （src/ui/base/icon_factory.py 向上到 src/）。
-      3. 兜底：exe 同级（standalone 布局）
-      4. 最终兜底：开发模式项目 src/
-    """
-    meipass = getattr(sys, "_MEIPASS", "")
-    if meipass and (Path(meipass) / "resources").is_dir():
-        return Path(meipass)
-
-    probe = Path(__file__).resolve().parent
-    for _ in range(6):
-        if (probe / "resources").is_dir():
-            return probe
-        if probe.parent == probe:
-            break
-        probe = probe.parent
-
-    try:
-        exe_dir = Path(sys.executable).parent
-        if (exe_dir / "resources").is_dir():
-            return exe_dir
-    except Exception:
-        pass
-
-    # 开发模式默认：src/ui/base/icon_factory.py → 上三级即项目 src/
-    return Path(__file__).resolve().parents[2]
+    return resource_root()
 
 
 ICON_DIR = _data_root() / "resources" / "icons"

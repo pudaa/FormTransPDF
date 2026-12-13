@@ -43,7 +43,7 @@ from src.ui.pdf.cover import (
     COVER_ORIGINAL,
     COVER_TRANSLATED,
 )
-from src.core.translation.rough import RoughTranslator
+from src.ui.services.rough_translator import RoughTranslator
 
 logger = logging.getLogger(__name__)
 

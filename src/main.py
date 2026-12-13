@@ -24,28 +24,16 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 
-def _is_frozen() -> bool:
-    """检测打包模式（PyInstaller / Nuitka）"""
-    return getattr(sys, "frozen", False) or hasattr(sys, "__compiled__")
-
-
-def _log_dir() -> Path:
-    """日志目录：开发=项目根；打包=用户目录（始终可写，与 output 同目录策略）"""
-    if _is_frozen():
-        base = Path.home() / "FormTransPDF"
-        base.mkdir(parents=True, exist_ok=True)
-        return base
-    return _PROJECT_ROOT
-
-
 def setup_logging() -> None:
-    """配置日志：开发=控制台；打包=控制台 + 日志文件（无控制台时仍可诊断）"""
+    """配置日志：开发=控制台；打包=控制台 + 日志文件（无控制台时仍可诊断）。"""
+    from src.core.paths import is_frozen, logs_dir
+
     handlers: list = [logging.StreamHandler()]
-    if _is_frozen():
+    if is_frozen():
         try:
             handlers.append(
                 logging.FileHandler(
-                    _log_dir() / "FormTransPDF.log", encoding="utf-8"
+                    logs_dir() / "FormTransPDF.log", encoding="utf-8"
                 )
             )
         except OSError:

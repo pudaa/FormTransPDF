@@ -40,24 +40,14 @@ def find_server_binary() -> Path | None:
     2. 打包后的 `_internal/llama-bin/` 或应用目录下的 `llama-bin/`
     3. 开发态项目根目录的 `_probe/llama-bin/`
     """
-    candidates = []
-
     custom = (os.environ.get("FORMTRANS_LLAMA_SERVER") or "").strip()
-    if custom:
-        candidates.append(Path(custom))
+    if custom and Path(custom).exists():
+        return Path(custom)
+
+    from src.core.paths import find_bundled
 
     name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
-    # PyInstaller/Nuitka onefile: exe 同目录；standalone: _internal 子目录
-    if getattr(sys, "frozen", False):
-        base = Path(sys.executable).parent
-        candidates += [base / "llama-bin" / name, base / "_internal" / "llama-bin" / name]
-    # 开发态：项目根
-    candidates.append(Path(__file__).resolve().parents[2] / "_probe" / "llama-bin" / name)
-
-    for p in candidates:
-        if p.exists():
-            return p
-    return None
+    return find_bundled(f"llama-bin/{name}")
 
 
 class ServerProcess(ProcessHandle):

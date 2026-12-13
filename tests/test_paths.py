@@ -118,3 +118,56 @@ def test_migrate_merges_subdirectory(tmp_path, monkeypatch):
     paths.migrate_legacy_data()
 
     assert (local / "FormTransPDF" / "output" / "rough_cache" / "x.rough.json").exists()
+
+
+def test_migrate_archives_legacy_dir(tmp_path, monkeypatch):
+    """迁移完成后旧目录必须改名归档，否则每次启动都会重扫一遍。"""
+    monkeypatch.setattr(paths, "is_frozen", lambda: True)
+    legacy = tmp_path / "legacy_home"
+    local = tmp_path / "Local"
+    monkeypatch.setattr(paths, "legacy_data_dir", lambda: legacy)
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+
+    (legacy / "output").mkdir(parents=True)
+    (legacy / "output" / "a.zh.dual.pdf").write_bytes(b"x")
+
+    paths.migrate_legacy_data()
+
+    assert not legacy.exists()
+    assert (local / "FormTransPDF" / "legacy_imported").is_dir()
+
+
+def test_second_migration_does_not_resurrect_deleted(tmp_path, monkeypatch):
+    """回归：归档标记存在时不再迁移——已删除的记录不能被旧目录搬回来。"""
+    monkeypatch.setattr(paths, "is_frozen", lambda: True)
+    legacy = tmp_path / "legacy_home"
+    local = tmp_path / "Local"
+    monkeypatch.setattr(paths, "legacy_data_dir", lambda: legacy)
+    monkeypatch.setenv("LOCALAPPDATA", str(local))
+
+    (local / "FormTransPDF" / "legacy_imported").mkdir(parents=True)
+    (legacy / "output").mkdir(parents=True)
+    (legacy / "output" / "resurrect.pdf").write_bytes(b"x")
+
+    paths.migrate_legacy_data()
+
+    assert not (local / "FormTransPDF" / "output" / "resurrect.pdf").exists()
+
+
+def test_resource_root_points_to_src_in_dev():
+    root = paths.resource_root()
+    assert (root / "resources" / "icons").is_dir()
+    assert root.name == "src"
+
+
+def test_find_bundled_hits_and_misses():
+    assert paths.find_bundled("resources/icons") is not None
+    assert paths.find_bundled("definitely/not/here") is None
+
+
+def test_logs_dir_under_app_data_when_frozen(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "is_frozen", lambda: True)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    d = paths.logs_dir()
+    assert d.is_dir() and d.name == "logs"
+    assert d.parent.name == "FormTransPDF"

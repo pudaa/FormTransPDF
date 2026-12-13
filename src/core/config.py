@@ -1,0 +1,41 @@
+"""
+应用配置的唯一声明处 —— 纯数据，无 Qt 依赖。
+
+键名、默认值、旧键别名都在这里声明；真正的读写由
+src/ui/services/config_store.py（QSettings 适配）落地。
+将来迁到 app_settings 表时只换 store 实现，本文件不动。
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+SETTINGS_ORG = "FormTransPDF"
+SETTINGS_APP = "FormTransPDF"
+
+# 动态键前缀：服务端模型列表缓存（model_cache_<translator>）
+MODEL_CACHE_PREFIX = "model_cache_"
+
+DEFAULTS: dict[str, Any] = {
+    "translator": "openai",
+    "api_key": "",
+    "model": "",
+    "base_url": "",
+    "lang_in": "en",
+    "lang_out": "zh",
+    "output_mode": "dual",
+    "quick_translate_auto_popup": True,
+}
+
+# 旧键兼容：新键缺失时回退读取（只读不写）
+LEGACY_ALIASES: dict[str, str] = {
+    # 粗糙翻译布局曾独立存储，现统一归并到「输出模式」
+    "output_mode": "rough_layout",
+}
+
+
+def default_for(key: str) -> Any:
+    """取某配置键的默认值；未声明的键直接报错，避免拼错的键静默生效。"""
+    if key not in DEFAULTS:
+        raise KeyError(f"未在 core.config.DEFAULTS 声明的配置键：{key}")
+    return DEFAULTS[key]

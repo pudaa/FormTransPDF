@@ -18,7 +18,7 @@ from pathlib import Path
 from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
-from src.core.signals import TranslationEvent, TranslationTask
+from src.core.events import TranslationEvent, TranslationTask
 from src.core.translation.engine import EngineNotReadyError, TranslationEngine
 from src.core.translation.records import (
     SourceInfo,
@@ -204,8 +204,8 @@ class _TranslationFlowMixin:
     def _on_auto_translate_toggled(self, checked: bool) -> None:
         """划词自动弹出即时翻译开关（持久化保存 + 更新提示）"""
         self._auto_popup_quick = checked
-        self._app_settings.setValue("quick_translate_auto_popup", checked)
-        self._app_settings.sync()
+        self._config.set("quick_translate_auto_popup", checked)
+        self._config.sync()
         self._auto_translate_switch.setToolTip(
             "划词时自动弹出即时翻译（开）" if checked else "划词时自动弹出即时翻译（关）"
         )

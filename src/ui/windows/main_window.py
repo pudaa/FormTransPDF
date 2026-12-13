@@ -24,7 +24,6 @@ except ImportError:  # conda 安装的 PySide6 把 shiboken6 作为顶层包
     import shiboken6
 from PySide6.QtCore import (
     QEvent,
-    QSettings,
     QThread,
     QTimer,
     Qt,
@@ -46,7 +45,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.signals import TranslationSignals
+from src.core.paths import output_dir
+from src.ui.services.signals import TranslationSignals
 from src.core.translation.engine import TranslationEngine
 from src.core.translation.records import (
     compute_source_fingerprint,
@@ -59,7 +59,8 @@ from src.core.translation.records import (
 from src.ui.base.icon_factory import IconHoverFilter, accent_icon, svg_icon
 from src.ui.base.theme import ThemePalette, theme_manager, _contrast_text
 from src.ui.dialogs.quick_translate import QuickTranslateDialog
-from src.ui.panels.settings import SettingsPanel, SETTINGS_APP, SETTINGS_ORG
+from src.ui.panels.settings import SettingsPanel
+from src.ui.services.config_store import ConfigStore
 from src.ui.pdf.cover import COVER_TRANSLATED, COVER_TRANSPARENT
 from src.ui.pdf.viewer import PDFViewer
 from src.ui.windows.history_flow import _HistoryFlowMixin
@@ -96,39 +97,7 @@ class _UpdateCheckThread(QThread):
             self.failed.emit(str(exc))
 
 
-def _is_frozen() -> bool:
-    """检测当前是否为打包（冻结）模式。
 
-    兼容 PyInstaller (sys.frozen) 和 Nuitka (sys.__compiled__)。
-    """
-    if getattr(sys, "frozen", False):
-        return True
-    if hasattr(sys, "__compiled__"):
-        return True
-    # 兜底：如果 exe 与 src/ 目录同级，说明是打包模式
-    try:
-        exe_dir = Path(sys.executable).parent
-        if (exe_dir / "src").is_dir():
-            # 可执行文件旁边有 src/，大概率是打包后的目录
-            return True
-        # 如果 exe 在 build-nuitka/main.dist/ 下，也是打包模式
-        if "build-nuitka" in exe_dir.parts or "main.dist" in exe_dir.parts:
-            return True
-    except Exception:
-        pass
-    return False
-
-
-def _get_output_dir() -> Path:
-    """获取翻译输出目录（同时是历史记录的来源）。
-
-    统一走 src/core/paths.output_dir()：
-    - 打包模式：%LOCALAPPDATA%\\FormTransPDF\\output
-    - 开发模式：项目根 output/
-    """
-    from src.core.paths import output_dir
-
-    return output_dir()
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -165,13 +134,11 @@ class MainWindow(
         self.setMinimumSize(self.MIN_WINDOW_W, self.MIN_WINDOW_H)
         self.resize(self.DEFAULT_W, self.DEFAULT_H)
 
-        self._output_dir = _get_output_dir()
+        self._output_dir = output_dir()
 
         # 划词自动弹出即时翻译开关（工具栏可切换，持久化保存）
-        self._app_settings = QSettings(SETTINGS_ORG, SETTINGS_APP)
-        self._auto_popup_quick = bool(
-            self._app_settings.value("quick_translate_auto_popup", True, type=bool)
-        )
+        self._config = ConfigStore()
+        self._auto_popup_quick = self._config.get_bool("quick_translate_auto_popup")
 
         # 窗口图标已在 app.py 中通过 QApplication.setWindowIcon 统一设置，
         # Windows 任务栏图标需要 QApplication 级别的图标，此处不再重复设置。
@@ -249,7 +216,7 @@ class MainWindow(
             return str(self._settings.output_mode_combo.currentData() or "dual")
         except Exception:
             return str(
-                self._app_settings.value("output_mode", "dual") or "dual"
+                self._config.get_str("output_mode") or "dual"
             )
 
     def _required_viewer_kind(self) -> str:
