@@ -18,9 +18,12 @@ import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .db import Library
+from .db import Library, transaction
 
 logger = logging.getLogger(__name__)
+
+# app_meta 里的"已导入"标记：保证旧数据只搬一次
+MARKER_KEY = "legacy_output_imported"
 
 SIDECAR_SUFFIX = ".zh.srcinfo.json"
 KNOWN_SUFFIXES = (
@@ -76,6 +79,30 @@ def _read_sidecar(path: Path) -> dict:
     except Exception:  # noqa: BLE001 - sidecar 损坏不应中断迁移
         logger.warning("sidecar 解析失败：%s", path, exc_info=True)
         return {}
+
+
+def migrate_once(library: Library, output_dir: Path | str) -> MigrationReport | None:
+    """只把旧 output/ 导一次：已标记过直接返回 None。
+
+    成功后写 app_meta 标记，避免每次启动重扫，也避免"用户已删除的记录被旧目录搬回"。
+    什么也没搬到时不留标记（下次启动再检查一次）。
+    """
+    row = library.conn.execute(
+        "SELECT value FROM app_meta WHERE key = ?", (MARKER_KEY,)
+    ).fetchone()
+    if row is not None:
+        return None
+
+    report = import_legacy_output(library, output_dir)
+    if report.ok and (report.groups or report.rough_moved):
+        import time
+
+        with transaction(library.conn) as conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO app_meta(key, value) VALUES(?, ?)",
+                (MARKER_KEY, str(time.time())),
+            )
+    return report
 
 
 def import_legacy_output(library: Library, output_dir: Path | str) -> MigrationReport:

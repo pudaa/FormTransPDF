@@ -11,7 +11,7 @@ from pathlib import Path
 
 from .db import DB_FILENAME, DOCUMENTS_DIRNAME, SCHEMA_VERSION, Library, connect, initialize
 from .documents import SNAPSHOT_NAME, DocumentRepository
-from .migrate import MigrationReport, import_legacy_output
+from .migrate import MigrationReport, import_legacy_output, migrate_once
 from .models import (
     STATUS_DONE,
     STATUS_FAILED,
@@ -43,6 +43,7 @@ __all__ = [
     "TranslationRepository",
     "connect",
     "import_legacy_output",
+    "migrate_once",
     "initialize",
     "open_library",
     "rebuild_from_disk",

@@ -45,13 +45,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from src.core.library import open_library
+from src.core.library.migrate import migrate_once
 from src.core.paths import output_dir
 from src.ui.services.signals import TranslationSignals
 from src.core.translation.engine import TranslationEngine
 from src.core.translation.records import (
-    compute_source_fingerprint,
     load_rough_sidecar,
-    rough_cache_path,
     rough_sources_from_sidecar,
     rough_translations_from_sidecar,
     save_rough_sidecar,
@@ -70,7 +70,7 @@ from src.ui.windows.translation_flow import _EngineLoader, _TranslationFlowMixin
 from src.ui.windows.window_chrome import _WindowChromeMixin, TitleBar
 from src.ui.widgets.document_tab_bar import DocumentTab, DocumentTabBar, _adjust_index
 from src.ui.widgets.drop_zone import DropZone
-from src.ui.widgets.history_panel import HistoryPanel
+from src.ui.widgets.library_panel import LibraryPanel
 from src.ui.widgets.minimap import MinimapPanel
 from src.ui.widgets.switch import Switch
 
@@ -134,7 +134,8 @@ class MainWindow(
         self.setMinimumSize(self.MIN_WINDOW_W, self.MIN_WINDOW_H)
         self.resize(self.DEFAULT_W, self.DEFAULT_H)
 
-        self._output_dir = output_dir()
+        self._output_dir = output_dir()  # 旧版平铺输出目录（仅用于一次性迁移）
+        self._library = open_library()
 
         # 划词自动弹出即时翻译开关（工具栏可切换，持久化保存）
         self._config = ConfigStore()
@@ -166,7 +167,8 @@ class MainWindow(
         self._build_ui()
         self._setup_window_chrome()
         self._connect_signals()
-        self._history.refresh()  # 启动时扫描已有记录
+        self._migrate_legacy_history()  # 旧版平铺输出一次性入库（幂等）
+        self._history.refresh()
         self.setAcceptDrops(True)
         self._start_engine_load()
         self._schedule_update_check()
@@ -444,7 +446,7 @@ class MainWindow(
         layout.addWidget(self._sidebar_divider)
 
         # 历史记录
-        self._history = HistoryPanel(self._output_dir)
+        self._history = LibraryPanel(self._library)
         layout.addWidget(self._history, stretch=1)
 
         return sidebar
@@ -1124,9 +1126,7 @@ class MainWindow(
             if not result:
                 return
             profile = self._settings.translation_profile()
-            path = rough_cache_path(
-                self._output_dir, tab.source_hash or "", tab.source_bytes_hash or ""
-            )
+            path = self._rough_sidecar_path(tab)
             save_rough_sidecar(
                 path,
                 source_hash=tab.source_hash or "",
@@ -1152,9 +1152,7 @@ class MainWindow(
                 return 0
             if not (tab.source_hash or tab.source_bytes_hash):
                 return 0
-            path = rough_cache_path(
-                self._output_dir, tab.source_hash or "", tab.source_bytes_hash or ""
-            )
+            path = self._rough_sidecar_path(tab)
             data = load_rough_sidecar(path)
             if not data:
                 return 0
@@ -1171,18 +1169,6 @@ class MainWindow(
         except Exception:
             logger.debug("载入粗译缓存失败", exc_info=True)
             return 0
-
-    def _on_history_rough_selected(self, source_path: str) -> None:
-        """点击历史「粗译」记录：重新打开源文件，译文按指纹自动命中。"""
-        p = Path(source_path) if source_path else None
-        if not p or not p.exists():
-            QMessageBox.information(
-                self, "粗译记录",
-                "源文件不存在或已被移动，无法打开。\n"
-                "把同名 PDF 重新拖入即可 — 译文按内容指纹自动命中缓存。",
-            )
-            return
-        self._load_pdf(str(p))
 
     def _on_rough_ready(self) -> None:
         self._sync_rough_ui()
@@ -1290,11 +1276,9 @@ class MainWindow(
         self._signals.progress.connect(self._on_progress)
         self._signals.finished.connect(self._on_finished)
         self._signals.error_occurred.connect(self._on_error)
-        self._history.result_selected.connect(self._on_history_selected)
-        # 历史中的「粗译」记录：重新打开源文件（文本层就绪后自动命中缓存）
-        self._history.rough_selected.connect(self._on_history_rough_selected)
-        # 历史删除前释放 viewer 句柄 + 关闭引用被删文件的标签页（Windows 文件锁）
-        self._history.about_to_delete_files.connect(self._on_history_delete_files)
+        # 书架：双击打开 / 删除前释放句柄
+        self._history.result_selected.connect(self._on_library_open)
+        self._history.about_to_delete.connect(self._on_library_delete)
         # 输出模式变更（单/双栏）：重建 viewer —— BabelDoc 结果与粗糙翻译布局统一生效
         self._settings.output_mode_combo.currentIndexChanged.connect(
             self._on_output_mode_changed
@@ -1318,6 +1302,42 @@ class MainWindow(
         if path:
             self._load_pdf(path)
 
+    # ═══════════════════════════════════════════════════════════
+    # 书架接线
+    # ═══════════════════════════════════════════════════════════
+
+    def _on_library_open(self, doc_id: int) -> None:
+        """书架双击 → 打开文档（实现见 _HistoryFlowMixin._open_document）。"""
+        self._open_document(doc_id)
+
+    def _rough_sidecar_path(self, tab) -> Path:
+        """粗译缓存落位：已入库文档放自己的目录，未入库退化为旧 output 布局。"""
+        base = self._output_dir
+        if getattr(tab, "doc_id", 0):
+            doc = self._library.documents.get(tab.doc_id)
+            if doc is not None:
+                return self._library.document_dir(doc.uid) / (
+                    f"{(tab.source_hash or 'nohash')[:32]}.rough.json"
+                )
+        from src.core.translation.records import rough_cache_path
+
+        return rough_cache_path(base, tab.source_hash or "", tab.source_bytes_hash or "")
+
+    def _migrate_legacy_history(self) -> None:
+        """一次性把旧版平铺 output/ 导入文档库（只移动不删除，幂等）。"""
+        try:
+            report = migrate_once(self._library, self._output_dir)
+            if report is None:
+                return
+            logger.info("旧历史迁移：%s", report.summary())
+            if report.leftovers:
+                logger.info("未识别文件 %d 个，保留在原目录", len(report.leftovers))
+            if report.errors:
+                logger.warning("迁移中有 %d 项失败：%s", len(report.errors), report.errors[:3])
+            self._history.refresh()
+        except Exception:
+            logger.exception("旧历史迁移失败（不影响启动）")
+
     def _load_pdf(self, path: str) -> None:
         pdf_path = Path(path)
         if not pdf_path.exists():
@@ -1330,23 +1350,29 @@ class MainWindow(
                 self._activate_doc_tab(i)
                 return
 
-        # ── 计算源文件指纹（内容+字节），用于「已翻译过则复用」检测 ──
-        # 论文 PDF 通常很小，同步计算可接受；失败则跳过复用检测。
-        content_hash: str | None = None
-        bytes_hash: str | None = None
+        # ── 登记进文档库（引用模式：只记路径+指纹，不复制原件）──
+        # 指纹与页数在 core 层算好；失败则退化为"仅本次会话可见的标签"。
+        doc_id = 0
+        content_hash = ""
+        bytes_hash = ""
         try:
-            content_hash, bytes_hash = compute_source_fingerprint(pdf_path)
+            doc, created = self._library.documents.import_file(pdf_path)
+            doc_id = doc.id
+            content_hash = doc.content_hash
+            bytes_hash = doc.bytes_hash
+            logger.info("文档入库 #%d（新建=%s）", doc.id, created)
         except Exception:
-            logger.debug("Failed to fingerprint source pdf", exc_info=True)
+            logger.exception("文档入库失败（退化为临时标签）")
 
         # ── 新建文档标签页并激活（_activate_doc_tab 内部加载到 viewer）──
         tab = DocumentTab(
             title=pdf_path.stem,
+            doc_id=doc_id,
             source_pdf=pdf_path,
             view="source",
             has_source=True,
-            source_hash=content_hash or "",
-            source_bytes_hash=bytes_hash or "",
+            source_hash=content_hash,
+            source_bytes_hash=bytes_hash,
         )
         self._doc_tabs.append(tab)
         self._doc_tab_bar.add_tab(tab.title)
@@ -1357,6 +1383,7 @@ class MainWindow(
             return
 
         self._download_btn.setEnabled(False)
+        self._history.refresh()  # 新文档立即出现在书架
 
         # 若该文件已翻译过，给出可复用提示（真正复用发生在点击「翻译」时）
         if content_hash or bytes_hash:

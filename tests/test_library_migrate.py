@@ -7,7 +7,7 @@ import json
 import pytest
 
 from src.core.library.db import Library
-from src.core.library.migrate import import_legacy_output
+from src.core.library.migrate import MARKER_KEY, import_legacy_output, migrate_once
 from src.core.library.rebuild import rebuild_from_disk
 from src.core.library.documents import SNAPSHOT_NAME
 
@@ -109,6 +109,41 @@ def test_rough_cache_is_moved_into_doc_dir(lib, tmp_path):
 def test_missing_dir_returns_error(lib, tmp_path):
     report = import_legacy_output(lib, tmp_path / "nope")
     assert not report.ok
+
+
+def test_migrate_once_marks_and_skips_second_run(lib, tmp_path):
+    out = tmp_path / "output"
+    _write(out / "P.zh.dual.pdf")
+    (out / "P.zh.srcinfo.json").write_text(json.dumps({"source_hash": "hh"}), encoding="utf-8")
+
+    first = migrate_once(lib, out)
+    assert first is not None and first.imported == 1
+    marker = lib.conn.execute(
+        "SELECT value FROM app_meta WHERE key = ?", (MARKER_KEY,)
+    ).fetchone()
+    assert marker is not None
+
+    second = migrate_once(lib, out)
+    assert second is None
+    assert lib.documents.count() == 1
+
+
+def test_migrate_once_without_marker_when_empty(lib, tmp_path):
+    out = tmp_path / "output"
+    out.mkdir()
+    report = migrate_once(lib, out)
+    assert report is not None and report.groups == 0
+    assert lib.conn.execute(
+        "SELECT 1 FROM app_meta WHERE key = ?", (MARKER_KEY,)
+    ).fetchone() is None
+
+
+def test_migrate_once_no_marker_on_error(lib, tmp_path):
+    report = migrate_once(lib, tmp_path / "missing")
+    assert report is not None and not report.ok
+    assert lib.conn.execute(
+        "SELECT 1 FROM app_meta WHERE key = ?", (MARKER_KEY,)
+    ).fetchone() is None
 
 
 def test_rebuild_from_disk_restores_rows(lib, tmp_path):

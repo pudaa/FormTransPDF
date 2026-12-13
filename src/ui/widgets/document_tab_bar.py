@@ -43,6 +43,7 @@ class DocumentTab:
     has_source: bool = True        # 是否有真实源文件（历史结果标签页为 False）
     source_hash: str = ""          # 源文件内容指纹（复用检测）
     source_bytes_hash: str = ""    # 源文件字节指纹（复用检测兜底）
+    doc_id: int = 0                # 文档库中的文档 id（0=未登记，仅内存标签）
 
 
 def _adjust_index(index: int, from_i: int, to_i: int) -> int:

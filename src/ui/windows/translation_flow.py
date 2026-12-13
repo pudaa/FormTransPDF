@@ -19,13 +19,8 @@ from PySide6.QtCore import QObject, Signal
 from PySide6.QtWidgets import QFileDialog, QMessageBox
 
 from src.core.events import TranslationEvent, TranslationTask
+from src.core.library import STATUS_DONE, STATUS_RUNNING
 from src.core.translation.engine import EngineNotReadyError, TranslationEngine
-from src.core.translation.records import (
-    SourceInfo,
-    compute_source_fingerprint,
-    sidecar_path,
-    write_source_info,
-)
 from src.ui.dialogs.quick_translate import QuickTranslateDialog
 
 logger = logging.getLogger(__name__)
@@ -82,7 +77,7 @@ class _TranslationFlowMixin:
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
                 QMessageBox.StandardButton.Yes,
             )
-            if reply == QMessageBox.StandardButton.Yes and self._apply_history_result(reuse):
+            if reply == QMessageBox.StandardButton.Yes and self._apply_library_result(reuse):
                 return
 
         # 先持久化设置：即使引擎未就绪/加载失败，用户的选择也必须保存
@@ -115,7 +110,17 @@ class _TranslationFlowMixin:
         self._settings.setStyleSheet(f"background: transparent;")
         self._progress.setVisible(True)
         self._progress.setValue(0)
-        asyncio.ensure_future(self._run_translate(task))
+
+        # 书架状态：翻译中（失败/完成会再刷新）
+        tab = self._active_doc_tab()
+        if tab is not None and tab.doc_id:
+            try:
+                self._library.documents.set_status(tab.doc_id, STATUS_RUNNING)
+                self._history.refresh()
+            except Exception:
+                logger.debug("标记翻译中失败", exc_info=True)
+
+        asyncio.ensure_future(self._run_translate(task, self._translate_output_dir()))
 
     def _start_engine_load(self) -> None:
         """后台线程加载翻译引擎（重型 pdf2zh_next/babeldoc 导入），不阻塞启动。"""
@@ -142,9 +147,18 @@ class _TranslationFlowMixin:
         logger.error("Translation engine failed to load: %s", message)
         self._settings.set_status(f"翻译引擎加载失败：{message}", is_error=True)
 
-    async def _run_translate(self, task: TranslationTask) -> None:
+    def _translate_output_dir(self) -> Path:
+        """译文输出目录：已入库文档写自己的目录，未入库退化为旧 output/。"""
+        tab = self._active_doc_tab()
+        if tab is not None and getattr(tab, "doc_id", 0):
+            doc = self._library.documents.get(tab.doc_id)
+            if doc is not None:
+                return self._library.document_dir(doc.uid)
+        return self._output_dir
+
+    async def _run_translate(self, task: TranslationTask, output_dir: Path) -> None:
         try:
-            async for event in self._engine.run(task, self._signals, output_dir=self._output_dir):
+            async for event in self._engine.run(task, self._signals, output_dir=output_dir):
                 pass
         except EngineNotReadyError as exc:
             self._settings.set_status(str(exc), is_error=True)
@@ -156,45 +170,28 @@ class _TranslationFlowMixin:
             self._progress.setVisible(False)
 
     def _record_translation(self, event: TranslationEvent) -> None:
-        """将「源文件指纹 → 翻译结果」写入 sidecar，供后续重复提交复用。
+        """把译文产物登记进文档库（替代旧版 sidecar 文件）。
 
-        sidecar 位于 output/{base}.zh.srcinfo.json；写入失败仅记日志，不影响主流程。
+        同一文档换引擎/换模型重译会各留一条 translations 记录（不覆盖）。
         """
+        tab = self._active_doc_tab()
+        doc_id = getattr(tab, "doc_id", 0) if tab is not None else 0
+        if not doc_id or not self._current_pdf:
+            return
         try:
-            # 从结果文件名推导结果组基名（如 xxx.zh.dual.pdf → xxx）
-            base = None
-            for p in (event.dual_pdf_path, event.mono_pdf_path):
-                if not p:
-                    continue
-                for suffix in (".zh.dual.pdf", ".zh.mono.pdf"):
-                    if p.name.endswith(suffix):
-                        base = p.name[: -len(suffix)]
-                        break
-                if base:
-                    break
-            if base is None or not self._current_pdf:
-                return
-
-            content_hash = getattr(self, "_current_pdf_hash", None)
-            bytes_hash = getattr(self, "_current_pdf_bytes_hash", None)
-            if not content_hash or not bytes_hash:
-                content_hash, bytes_hash = compute_source_fingerprint(self._current_pdf)
-
             task = self._settings.build_task(str(self._current_pdf))
-            info = SourceInfo(
-                source_hash=content_hash,
-                source_bytes_hash=bytes_hash,
-                source_name=self._current_pdf.name,
-                source_path=str(self._current_pdf.resolve()),
+            self._library.translations.upsert(
+                doc_id,
                 lang_in=task.lang_in,
                 lang_out=task.lang_out,
                 translator=task.translator,
+                model=task.model,
                 output_mode=task.output_mode,
-                timestamp=time.time(),
+                status="done",
             )
-            write_source_info(sidecar_path(self._output_dir, base), info)
+            self._library.documents.set_status(doc_id, STATUS_DONE)
         except Exception:
-            logger.exception("Failed to record translation source info")
+            logger.exception("登记译文产物失败")
 
     def _on_progress(self, event: TranslationEvent) -> None:
         self._progress.setMaximum(event.total)
