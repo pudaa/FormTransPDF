@@ -97,6 +97,13 @@ def resource_root() -> Path:
     return Path(__file__).resolve().parents[2]
 
 
+def library_root() -> Path:
+    """文档库根目录（library.db + documents/ 所在）。"""
+    d = app_data_dir() / "library"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
 def logs_dir() -> Path:
     """日志目录。打包=应用数据目录下 logs/；开发=项目根。"""
     d = app_data_dir() / "logs" if is_frozen() else app_data_dir()

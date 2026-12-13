@@ -165,6 +165,14 @@ def test_find_bundled_hits_and_misses():
     assert paths.find_bundled("definitely/not/here") is None
 
 
+def test_library_root_under_app_data_when_frozen(tmp_path, monkeypatch):
+    monkeypatch.setattr(paths, "is_frozen", lambda: True)
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    d = paths.library_root()
+    assert d.is_dir() and d.name == "library"
+    assert d.parent.name == "FormTransPDF"
+
+
 def test_logs_dir_under_app_data_when_frozen(tmp_path, monkeypatch):
     monkeypatch.setattr(paths, "is_frozen", lambda: True)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))

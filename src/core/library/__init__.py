@@ -1,0 +1,58 @@
+"""
+文档库：SQLite 元数据 + 一文档一目录的产物布局。
+
+对外只需 open_library()；内部 db / documents / translations / session / migrate / rebuild
+各自职责单一，都可在无显示环境直接 pytest。
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from .db import DB_FILENAME, DOCUMENTS_DIRNAME, SCHEMA_VERSION, Library, connect, initialize
+from .documents import SNAPSHOT_NAME, DocumentRepository
+from .migrate import MigrationReport, import_legacy_output
+from .models import (
+    STATUS_DONE,
+    STATUS_FAILED,
+    STATUS_NONE,
+    STATUS_RUNNING,
+    Document,
+    Translation,
+)
+from .rebuild import rebuild_from_disk
+from .session import OpenTab, SessionRepository
+from .translations import TranslationRepository
+
+__all__ = [
+    "DB_FILENAME",
+    "DOCUMENTS_DIRNAME",
+    "SCHEMA_VERSION",
+    "DocumentRepository",
+    "Document",
+    "Library",
+    "MigrationReport",
+    "OpenTab",
+    "SNAPSHOT_NAME",
+    "STATUS_DONE",
+    "STATUS_FAILED",
+    "STATUS_NONE",
+    "STATUS_RUNNING",
+    "SessionRepository",
+    "Translation",
+    "TranslationRepository",
+    "connect",
+    "import_legacy_output",
+    "initialize",
+    "open_library",
+    "rebuild_from_disk",
+]
+
+
+def open_library(root: Path | None = None) -> Library:
+    """打开（必要时创建）文档库；默认落在应用数据目录的 library/ 下。"""
+    if root is None:
+        from src.core.paths import library_root
+
+        root = library_root()
+    return Library(root)

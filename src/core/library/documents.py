@@ -1,0 +1,388 @@
+"""
+文档仓储：导入（引用模式）、去重、查询、状态、软删/恢复、阅读进度。
+
+身份判定只依据**内容指纹**，与文件名无关 —— 这正是旧实现「同名 PDF 互相覆盖」的病根。
+本模块不依赖 Qt。
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import secrets
+import shutil
+import time
+from pathlib import Path
+from typing import Callable
+
+from .db import Library, transaction
+from .models import (
+    STATUS_DONE,
+    STATUS_FAILED,
+    STATUS_NONE,
+    STATUS_RUNNING,
+    Document,
+)
+
+logger = logging.getLogger(__name__)
+
+SNAPSHOT_NAME = "info.json"
+
+# 指纹与页数都允许注入，测试不必依赖真实 PDF
+FingerprintFn = Callable[[Path], "tuple[str, str]"]
+PageCountFn = Callable[[Path], int]
+
+
+def _default_fingerprint(path: Path) -> tuple[str, str]:
+    """复用既有实现（records.compute_source_fingerprint），避免两套指纹算法并存。"""
+    from src.core.translation.records import compute_source_fingerprint
+
+    return compute_source_fingerprint(path)
+
+
+def _default_page_count(path: Path) -> int:
+    try:
+        import fitz  # PyMuPDF
+
+        with fitz.open(str(path)) as doc:
+            return int(doc.page_count)
+    except Exception:  # noqa: BLE001 - 页数只是展示信息，读不到不影响导入
+        return 0
+
+
+def _now() -> float:
+    return time.time()
+
+
+class DocumentRepository:
+    """documents 表 + 每篇文档目录的读写入口。"""
+
+    def __init__(self, lib: Library) -> None:
+        self._lib = lib
+
+    # ── 导入 ────────────────────────────────────────────────
+
+    def import_file(
+        self,
+        path: Path | str,
+        *,
+        title: str | None = None,
+        authors: str = "",
+        year: int | None = None,
+        fingerprint_fn: FingerprintFn | None = None,
+        page_count_fn: PageCountFn | None = None,
+    ) -> tuple[Document, bool]:
+        """以**引用**方式登记一个 PDF。
+
+        返回 (文档, 是否新建)。内容指纹命中已有文档时直接返回既有记录，
+        不复制原文件、不建新目录。
+        """
+        path = Path(path)
+        if not path.is_file():
+            raise FileNotFoundError(f"文件不存在：{path}")
+
+        fingerprint = (fingerprint_fn or _default_fingerprint)(path)
+        content_hash, bytes_hash = fingerprint if isinstance(fingerprint, tuple) else ("", "")
+        content_hash = content_hash or ""
+        bytes_hash = bytes_hash or ""
+
+        existing = self.find_by_hash(content_hash, bytes_hash)
+        if existing is not None:
+            return existing, False
+
+        page_count = (page_count_fn or _default_page_count)(path)
+        ts = _now()
+        uid = self._new_uid()
+        doc = Document(
+            id=0,
+            uid=uid,
+            title=(title or path.stem).strip() or path.stem,
+            authors=authors,
+            year=year,
+            source_name=path.name,
+            source_path=str(path.resolve()),
+            source_missing=False,
+            content_hash=content_hash,
+            bytes_hash=bytes_hash,
+            page_count=page_count,
+            status=STATUS_NONE,
+            created_at=ts,
+            updated_at=ts,
+        )
+        with transaction(self._lib.conn) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO documents(
+                    uid, title, authors, year, source_name, source_path,
+                    source_missing, content_hash, bytes_hash, page_count,
+                    status, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?)
+                """,
+                (
+                    doc.uid, doc.title, doc.authors, doc.year, doc.source_name,
+                    doc.source_path, doc.content_hash, doc.bytes_hash,
+                    doc.page_count, doc.status, doc.created_at, doc.updated_at,
+                ),
+            )
+            doc.id = int(cur.lastrowid or 0)
+        self.write_snapshot(doc)
+        logger.info("导入文档 #%d %s（pages=%d）", doc.id, doc.title[:40], doc.page_count)
+        return doc, True
+
+    def add_reference(
+        self,
+        *,
+        title: str,
+        source_path: str = "",
+        source_name: str = "",
+        content_hash: str = "",
+        bytes_hash: str = "",
+        page_count: int = 0,
+        status: str = STATUS_DONE,
+    ) -> tuple[Document, bool]:
+        """登记一条没有源文件可读的文档（旧数据迁移用）。"""
+        existing = self.find_by_hash(content_hash, bytes_hash) if content_hash or bytes_hash else None
+        if existing is not None:
+            return existing, False
+
+        ts = _now()
+        doc = Document(
+            id=0, uid=self._new_uid(), title=title.strip() or "（未命名）",
+            source_name=source_name, source_path=source_path,
+            source_missing=not bool(source_path and Path(source_path).is_file()),
+            content_hash=content_hash, bytes_hash=bytes_hash,
+            page_count=page_count, status=status, created_at=ts, updated_at=ts,
+        )
+        with transaction(self._lib.conn) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO documents(
+                    uid, title, source_name, source_path, source_missing,
+                    content_hash, bytes_hash, page_count, status, created_at, updated_at
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (doc.uid, doc.title, doc.source_name, doc.source_path,
+                 int(doc.source_missing), doc.content_hash, doc.bytes_hash,
+                 doc.page_count, doc.status, doc.created_at, doc.updated_at),
+            )
+            doc.id = int(cur.lastrowid or 0)
+        self.write_snapshot(doc)
+        return doc, True
+
+    # ── 查询 ────────────────────────────────────────────────
+
+    def get(self, doc_id: int, *, include_deleted: bool = False) -> Document | None:
+        sql = "SELECT * FROM documents WHERE id = ?"
+        row = self._lib.conn.execute(sql, (doc_id,)).fetchone()
+        if row is None:
+            return None
+        doc = Document.from_row(row)
+        if doc.is_deleted and not include_deleted:
+            return None
+        return doc
+
+    def get_by_uid(self, uid: str) -> Document | None:
+        row = self._lib.conn.execute("SELECT * FROM documents WHERE uid = ?", (uid,)).fetchone()
+        return Document.from_row(row) if row else None
+
+    def find_by_hash(self, content_hash: str, bytes_hash: str = "") -> Document | None:
+        """内容指纹优先，其次字节指纹；只匹配未删除记录。"""
+        conn = self._lib.conn
+        if content_hash:
+            row = conn.execute(
+                "SELECT * FROM documents WHERE deleted_at IS NULL AND content_hash = ?",
+                (content_hash,),
+            ).fetchone()
+            if row is not None:
+                return Document.from_row(row)
+        if bytes_hash:
+            row = conn.execute(
+                "SELECT * FROM documents WHERE deleted_at IS NULL AND bytes_hash = ?",
+                (bytes_hash,),
+            ).fetchone()
+            if row is not None:
+                return Document.from_row(row)
+        return None
+
+    def list(
+        self,
+        *,
+        query: str = "",
+        status: str | None = None,
+        starred: bool | None = None,
+        sort: str = "recent",
+        include_deleted: bool = False,
+        limit: int = 200,
+        offset: int = 0,
+    ) -> list[Document]:
+        """书架列表查询（一次索引扫描，不再全量 stat 目录）。"""
+        where: list[str] = []
+        params: list[object] = []
+        if not include_deleted:
+            where.append("deleted_at IS NULL")
+        if query:
+            where.append("(title LIKE ? OR authors LIKE ? OR source_name LIKE ?)")
+            like = f"%{query}%"
+            params += [like, like, like]
+        if status:
+            where.append("status = ?")
+            params.append(status)
+        if starred is not None:
+            where.append("starred = ?")
+            params.append(int(starred))
+
+        order = {
+            "recent": "COALESCE(last_read_at, updated_at) DESC, id DESC",
+            "added": "created_at DESC, id DESC",
+            "title": "title COLLATE NOCASE ASC",
+        }.get(sort, "COALESCE(last_read_at, updated_at) DESC, id DESC")
+
+        sql = "SELECT * FROM documents"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += f" ORDER BY {order} LIMIT ? OFFSET ?"
+        params += [int(limit), int(offset)]
+        return [Document.from_row(r) for r in self._lib.conn.execute(sql, params)]
+
+    def count(self, *, include_deleted: bool = False) -> int:
+        sql = "SELECT COUNT(*) FROM documents"
+        if not include_deleted:
+            sql += " WHERE deleted_at IS NULL"
+        return int(self._lib.conn.execute(sql).fetchone()[0])
+
+    # ── 状态与阅读进度 ──────────────────────────────────────
+
+    def set_status(self, doc_id: int, status: str, error: str = "") -> None:
+        if status not in (STATUS_NONE, STATUS_RUNNING, STATUS_DONE, STATUS_FAILED):
+            raise ValueError(f"未知状态：{status}")
+        with transaction(self._lib.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET status = ?, updated_at = ? WHERE id = ?",
+                (status, _now(), doc_id),
+            )
+
+    def set_starred(self, doc_id: int, starred: bool) -> None:
+        with transaction(self._lib.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET starred = ?, updated_at = ? WHERE id = ?",
+                (int(starred), _now(), doc_id),
+            )
+
+    def update_reading(self, doc_id: int, page: int) -> None:
+        """记录阅读位置（页码 0 基），并刷新最近阅读时间。"""
+        ts = _now()
+        with transaction(self._lib.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET last_page = ?, last_read_at = ?, updated_at = ?"
+                " WHERE id = ?",
+                (max(0, int(page)), ts, ts, doc_id),
+            )
+
+    def touch_opened(self, doc_id: int) -> None:
+        ts = _now()
+        with transaction(self._lib.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET last_read_at = ?, updated_at = ? WHERE id = ?",
+                (ts, ts, doc_id),
+            )
+
+    def refresh_source_state(self, doc_id: int) -> bool:
+        """重新检查源文件是否还在（引用模式的必要维护）。"""
+        doc = self.get(doc_id)
+        if doc is None:
+            return False
+        missing = not (doc.source_path and Path(doc.source_path).is_file())
+        if missing != doc.source_missing:
+            with transaction(self._lib.conn) as conn:
+                conn.execute(
+                    "UPDATE documents SET source_missing = ?, updated_at = ? WHERE id = ?",
+                    (int(missing), _now(), doc_id),
+                )
+        return missing
+
+    # ── 软删除 / 恢复 / 彻底删除 ────────────────────────────
+
+    def soft_delete(self, doc_id: int) -> bool:
+        """移入回收站：目录搬到 .trash/<uid>，行标记 deleted_at。"""
+        doc = self.get(doc_id)
+        if doc is None:
+            return False
+        src = self._lib.documents_dir / doc.uid
+        dst = self._lib.trash_dir / doc.uid
+        self._lib.trash_dir.mkdir(exist_ok=True)
+        if src.is_dir():
+            try:
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.move(str(src), str(dst))
+            except OSError:
+                logger.warning("移动文档目录到回收站失败：%s", doc.uid, exc_info=True)
+        with transaction(self._lib.conn) as conn:
+            conn.execute("UPDATE documents SET deleted_at = ? WHERE id = ?", (_now(), doc_id))
+        return True
+
+    def restore(self, doc_id: int) -> bool:
+        doc = self.get(doc_id, include_deleted=True)
+        if doc is None or not doc.is_deleted:
+            return False
+        src = self._lib.trash_dir / doc.uid
+        dst = self._lib.documents_dir / doc.uid
+        if src.is_dir():
+            try:
+                if dst.exists():
+                    shutil.rmtree(dst)
+                shutil.move(str(src), str(dst))
+            except OSError:
+                logger.warning("从回收站恢复目录失败：%s", doc.uid, exc_info=True)
+        with transaction(self._lib.conn) as conn:
+            conn.execute("UPDATE documents SET deleted_at = NULL WHERE id = ?", (doc_id,))
+        return True
+
+    def purge(self, doc_id: int) -> bool:
+        """彻底删除：连目录一起删（不可恢复）。"""
+        doc = self.get(doc_id, include_deleted=True)
+        if doc is None:
+            return False
+        for base in (self._lib.documents_dir, self._lib.trash_dir):
+            d = base / doc.uid
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+        with transaction(self._lib.conn) as conn:
+            conn.execute("DELETE FROM documents WHERE id = ?", (doc_id,))
+        return True
+
+    # ── 快照（DB 丢失后可重建）──────────────────────────────
+
+    def write_snapshot(self, doc: Document) -> None:
+        """把文档元数据写成 documents/<uid>/info.json。"""
+        try:
+            d = self._lib.document_dir(doc.uid)
+            payload = {
+                "uid": doc.uid,
+                "title": doc.title,
+                "authors": doc.authors,
+                "year": doc.year,
+                "source_name": doc.source_name,
+                "source_path": doc.source_path,
+                "content_hash": doc.content_hash,
+                "bytes_hash": doc.bytes_hash,
+                "page_count": doc.page_count,
+                "status": doc.status,
+                "created_at": doc.created_at,
+                "schema": 1,
+            }
+            (d / SNAPSHOT_NAME).write_text(
+                json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
+            )
+        except OSError:
+            logger.warning("写入 info.json 失败：%s", doc.uid, exc_info=True)
+
+    # ── 内部 ────────────────────────────────────────────────
+
+    def _new_uid(self) -> str:
+        conn = self._lib.conn
+        for _ in range(20):
+            uid = secrets.token_hex(4)
+            if conn.execute("SELECT 1 FROM documents WHERE uid = ?", (uid,)).fetchone() is None:
+                return uid
+        raise RuntimeError("无法生成唯一的文档 uid")

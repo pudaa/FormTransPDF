@@ -1,0 +1,239 @@
+"""
+文档库 SQLite 底座：连接、建表、事务、schema 版本。
+
+设计约束：
+- 只用标准库 sqlite3，不引 ORM（便携 exe 不多带依赖）；
+- WAL + foreign_keys：读不阻塞写，删文档时关联行自动级联；
+- schema 演进靠 PRAGMA user_version 递增，升级逻辑集中在 _MIGRATIONS；
+- 本模块不依赖 Qt，可在无显示环境直接 pytest。
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Iterator
+
+logger = logging.getLogger(__name__)
+
+SCHEMA_VERSION = 1
+DB_FILENAME = "library.db"
+DOCUMENTS_DIRNAME = "documents"
+TRASH_DIRNAME = ".trash"
+
+# ── v1 schema ────────────────────────────────────────────────────────────
+_SCHEMA_V1: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS documents(
+        id INTEGER PRIMARY KEY,
+        uid TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL DEFAULT '',
+        authors TEXT NOT NULL DEFAULT '',
+        year INTEGER,
+        source_name TEXT NOT NULL DEFAULT '',
+        source_path TEXT NOT NULL DEFAULT '',
+        source_missing INTEGER NOT NULL DEFAULT 0,
+        content_hash TEXT NOT NULL DEFAULT '',
+        bytes_hash TEXT NOT NULL DEFAULT '',
+        page_count INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'none',
+        starred INTEGER NOT NULL DEFAULT 0,
+        last_page INTEGER NOT NULL DEFAULT 0,
+        last_read_at REAL,
+        created_at REAL NOT NULL,
+        updated_at REAL NOT NULL,
+        deleted_at REAL
+    )
+    """,
+    # 同一份内容只登记一次（软删的记录不参与唯一约束）
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS ux_doc_content ON documents(content_hash)
+        WHERE deleted_at IS NULL AND content_hash <> ''
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_doc_list ON documents(deleted_at, last_read_at DESC)",
+    "CREATE INDEX IF NOT EXISTS ix_doc_updated ON documents(deleted_at, updated_at DESC)",
+    """
+    CREATE TABLE IF NOT EXISTS translations(
+        id INTEGER PRIMARY KEY,
+        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        lang_in TEXT NOT NULL DEFAULT 'en',
+        lang_out TEXT NOT NULL DEFAULT 'zh',
+        translator TEXT NOT NULL DEFAULT '',
+        model TEXT NOT NULL DEFAULT '',
+        output_mode TEXT NOT NULL DEFAULT 'dual',
+        rel_dir TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'done',
+        error TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL,
+        UNIQUE(doc_id, lang_in, lang_out, translator, model)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_translations_doc ON translations(doc_id)",
+    """
+    CREATE TABLE IF NOT EXISTS tags(
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE,
+        color TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS doc_tags(
+        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+        PRIMARY KEY(doc_id, tag_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_doctag_tag ON doc_tags(tag_id)",
+    """
+    CREATE TABLE IF NOT EXISTS tasks(
+        id INTEGER PRIMARY KEY,
+        doc_id INTEGER REFERENCES documents(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL DEFAULT 'translate',
+        status TEXT NOT NULL DEFAULT 'queued',
+        progress REAL NOT NULL DEFAULT 0,
+        total REAL NOT NULL DEFAULT 0,
+        started_at REAL,
+        finished_at REAL,
+        error TEXT NOT NULL DEFAULT '',
+        payload_json TEXT NOT NULL DEFAULT ''
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_tasks_status ON tasks(status, id)",
+    """
+    CREATE TABLE IF NOT EXISTS open_tabs(
+        idx INTEGER PRIMARY KEY,
+        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        view TEXT NOT NULL DEFAULT 'source',
+        page INTEGER NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE TABLE IF NOT EXISTS app_meta(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+    "CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
+)
+
+_MIGRATIONS = {1: _SCHEMA_V1}
+
+
+# ── 连接与初始化 ─────────────────────────────────────────────────────────
+
+def connect(db_path: Path) -> sqlite3.Connection:
+    """打开连接并设置 PRAGMA（WAL / 外键 / 行工厂）。"""
+    db_path = Path(db_path)
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=15.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    return conn
+
+
+def schema_version(conn: sqlite3.Connection) -> int:
+    return int(conn.execute("PRAGMA user_version").fetchone()[0])
+
+
+def initialize(conn: sqlite3.Connection) -> int:
+    """确保库结构为当前版本；返回初始化后的版本号。"""
+    current = schema_version(conn)
+    if current > SCHEMA_VERSION:
+        raise RuntimeError(
+            f"数据库版本 {current} 高于本程序支持的 {SCHEMA_VERSION}，"
+            "请升级 FormTransPDF（或换用较新的版本打开）"
+        )
+    if current == SCHEMA_VERSION:
+        return current
+
+    with transaction(conn):
+        for stmt in _MIGRATIONS[SCHEMA_VERSION]:
+            conn.execute(stmt)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    logger.info("文档库已初始化为 schema v%d", SCHEMA_VERSION)
+    return SCHEMA_VERSION
+
+
+@contextmanager
+def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
+    """显式事务；异常时回滚。"""
+    conn.execute("BEGIN")
+    try:
+        yield conn
+    except BaseException:
+        conn.execute("ROLLBACK")
+        raise
+    else:
+        conn.execute("COMMIT")
+
+
+class Library:
+    """文档库门面：持有连接、目录与各仓储。
+
+    root 目录布局：
+        root/library.db
+        root/documents/<uid>/...
+    """
+
+    def __init__(self, root: Path) -> None:
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+        self.documents_dir = self.root / DOCUMENTS_DIRNAME
+        self.documents_dir.mkdir(exist_ok=True)
+        self.trash_dir = self.root / TRASH_DIRNAME
+        self.db_path = self.root / DB_FILENAME
+        self._conn = connect(self.db_path)
+        initialize(self._conn)
+        self._documents = None
+        self._translations = None
+        self._session = None
+
+    # ── 访问器 ─────────────────────────────────────────────
+    @property
+    def conn(self) -> sqlite3.Connection:
+        return self._conn
+
+    def document_dir(self, uid: str) -> Path:
+        """某篇文档的产物目录（懒创建）。"""
+        d = self.documents_dir / uid
+        d.mkdir(parents=True, exist_ok=True)
+        return d
+
+    def transaction(self):
+        return transaction(self._conn)
+
+    # ── 仓储（懒加载，避免模块间循环导入）───────────────
+    @property
+    def documents(self):
+        if self._documents is None:
+            from .documents import DocumentRepository
+
+            self._documents = DocumentRepository(self)
+        return self._documents
+
+    @property
+    def translations(self):
+        if self._translations is None:
+            from .translations import TranslationRepository
+
+            self._translations = TranslationRepository(self)
+        return self._translations
+
+    @property
+    def session(self):
+        if self._session is None:
+            from .session import SessionRepository
+
+            self._session = SessionRepository(self)
+        return self._session
+
+    def close(self) -> None:
+        try:
+            self._conn.close()
+        except Exception:  # noqa: BLE001 - 关闭失败不阻塞退出
+            logger.warning("关闭文档库连接失败", exc_info=True)
+
+    def __enter__(self) -> "Library":
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
