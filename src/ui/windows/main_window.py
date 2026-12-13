@@ -128,14 +128,15 @@ class MainWindow(
     DEFAULT_W = 1400
     DEFAULT_H = 850
 
-    def __init__(self) -> None:
+    def __init__(self, library=None) -> None:
+        """library 可注入（测试用临时库）；默认打开应用数据目录下的文档库。"""
         super().__init__()
         self.setWindowTitle("FormTransPDF — PDF 论文翻译")
         self.setMinimumSize(self.MIN_WINDOW_W, self.MIN_WINDOW_H)
         self.resize(self.DEFAULT_W, self.DEFAULT_H)
 
         self._output_dir = output_dir()  # 旧版平铺输出目录（仅用于一次性迁移）
-        self._library = open_library()
+        self._library = library if library is not None else open_library()
 
         # 划词自动弹出即时翻译开关（工具栏可切换，持久化保存）
         self._config = ConfigStore()
@@ -1324,8 +1325,16 @@ class MainWindow(
         return rough_cache_path(base, tab.source_hash or "", tab.source_bytes_hash or "")
 
     def _migrate_legacy_history(self) -> None:
-        """一次性把旧版平铺 output/ 导入文档库（只移动不删除，幂等）。"""
+        """一次性把旧版平铺 output/ 导入文档库（只移动不删除，幂等）。
+
+        只在打包态执行：开发模式的"旧目录"是项目根 output/（开发产物），
+        不该被自动搬走；开发态需要迁移时用 _probe/migrate_real.py。
+        """
         try:
+            from src.core.paths import is_frozen
+
+            if not is_frozen():
+                return
             report = migrate_once(self._library, self._output_dir)
             if report is None:
                 return

@@ -40,12 +40,16 @@ def pdfs(tmp_path):
 
 
 @pytest.fixture
-def window(monkeypatch, qapp):
-    """最小化启动的 MainWindow（跳过引擎后台加载）。"""
+def window(monkeypatch, qapp, tmp_path):
+    """最小化启动的 MainWindow（跳过引擎后台加载，数据目录隔离到 tmp）。"""
+    import src.core.paths as paths
+    from src.core.library import open_library
     from src.ui.windows.main_window import MainWindow
 
+    # 数据目录隔离：绝不让测试写到真实的 %LOCALAPPDATA% 或项目根
+    monkeypatch.setattr(paths, "app_data_dir", lambda: tmp_path / "appdata")
     monkeypatch.setattr(MainWindow, "_start_engine_load", lambda self: None)
-    w = MainWindow()
+    w = MainWindow(library=open_library(tmp_path / "library"))
     w.resize(1200, 900)
     w.show()
     yield w
