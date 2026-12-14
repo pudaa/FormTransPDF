@@ -26,6 +26,7 @@ class _TitleTask(QRunnable):
         profile_getter: Callable[[], Any],
         limit: int,
         docs: Iterable[Any] | None,
+        only_translated: bool,
         signals: _TitleSignals,
     ) -> None:
         super().__init__()
@@ -33,6 +34,7 @@ class _TitleTask(QRunnable):
         self._profile_getter = profile_getter
         self._limit = limit
         self._docs = list(docs) if docs is not None else None
+        self._only_translated = only_translated
         self._signals = signals
         self.setAutoDelete(True)
 
@@ -41,7 +43,11 @@ class _TitleTask(QRunnable):
             profile = self._profile_getter()
             translate_fn = make_title_translator(profile)
             count = translate_titles(
-                self._library, translate_fn, limit=self._limit, docs=self._docs
+                self._library,
+                translate_fn,
+                limit=self._limit,
+                docs=self._docs,
+                only_translated=self._only_translated,
             )
         except Exception:  # noqa: BLE001 - 标题译文是锦上添花，失败不冒泡
             count = 0
@@ -66,14 +72,25 @@ class TitleWorker(QObject):
         self._signals.finished.connect(self._on_finished)
         self._running = False
 
-    def start(self, *, limit: int = 24, docs: Iterable[Any] | None = None) -> bool:
+    def start(
+        self,
+        *,
+        limit: int = 24,
+        docs: Iterable[Any] | None = None,
+        only_translated: bool = False,
+    ) -> bool:
         """排队一次翻译；已有任务在跑就跳过（避免堆积）。"""
         if self._running:
             return False
         self._running = True
         self._pool.start(
             _TitleTask(
-                self._library, self._profile_getter, limit, docs, self._signals
+                self._library,
+                self._profile_getter,
+                limit,
+                docs,
+                only_translated,
+                self._signals,
             )
         )
         return True

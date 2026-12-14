@@ -114,6 +114,19 @@ def test_titles_pending_and_translate(lib):
     assert english.id not in [d.id for d in titles.pending_titles(lib, limit=10)]
 
 
+def test_pending_titles_only_translated(lib):
+    """done_only 策略：只挑已有译文的文档补标题，不替整库花额度。"""
+    # add_reference 的 status 默认就是 done（迁移旧结果用），未译的要显式传 none
+    done, _ = lib.documents.add_reference(title="Done Paper")
+    untouched, _ = lib.documents.add_reference(title="Untranslated Paper", status="none")
+    ids = [d.id for d in titles.pending_titles(lib, limit=10, only_translated=True)]
+    assert done.id in ids
+    assert untouched.id not in ids
+    # 不传 only_translated 时两篇都在队列里
+    all_ids = [d.id for d in titles.pending_titles(lib, limit=10)]
+    assert {done.id, untouched.id} <= set(all_ids)
+
+
 def test_translate_titles_survives_failures(lib):
     """单条翻译抛异常只跳过这一条，不影响后续（引擎未就绪时就是这种路径）。"""
     first, _ = lib.documents.add_reference(title="First Paper")

@@ -33,11 +33,21 @@ def needs_title_zh(doc: Document) -> bool:
     return bool(title) and not (doc.title_zh or "").strip() and not _has_cjk(title)
 
 
-def pending_titles(library: Library, limit: int = DEFAULT_BATCH) -> list[Document]:
-    """取待补标题译文的文档：已译过的优先，其次最近打开过的。"""
+def pending_titles(
+    library: Library,
+    limit: int = DEFAULT_BATCH,
+    *,
+    only_translated: bool = False,
+) -> list[Document]:
+    """取待补标题译文的文档：已译过的优先，其次最近打开过的。
+
+    only_translated=True 时只挑已有译文的文档（对应配置 done_only：
+    只给真正读过的论文补标题，不替整个库花翻译额度）。
+    """
+    clause = " AND status = 'done'" if only_translated else ""
     rows = library.conn.execute(
         "SELECT * FROM documents"
-        " WHERE deleted_at IS NULL AND title_zh = '' AND title <> ''"
+        " WHERE deleted_at IS NULL AND title_zh = '' AND title <> ''" + clause +
         " ORDER BY (status = 'done') DESC, COALESCE(last_read_at, 0) DESC, id DESC"
         " LIMIT ?",
         (int(max(limit, 1)) * 2,),   # 多取一些，中文标题要在 Python 侧筛掉
@@ -74,11 +84,16 @@ def translate_titles(
     *,
     limit: int = DEFAULT_BATCH,
     docs: Iterable[Document] | None = None,
+    only_translated: bool = False,
 ) -> int:
     """补一批标题译文，返回成功条数。失败静默跳过（下次再试）。"""
     if translate_fn is None:
         return 0
-    candidates = list(docs) if docs is not None else pending_titles(library, limit)
+    candidates = (
+        list(docs)
+        if docs is not None
+        else pending_titles(library, limit, only_translated=only_translated)
+    )
     done = 0
     for doc in candidates:
         if not needs_title_zh(doc):

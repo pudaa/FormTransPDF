@@ -1796,14 +1796,36 @@ class MainWindow(
         except Exception:  # noqa: BLE001 - 配置未就绪时静默跳过
             return None
 
+    def _title_mode(self) -> str:
+        """标题译文策略（设置里可改）：off / manual / done_only / auto。
+
+        缺键时按 auto 处理（老版本配置没有这个键）。
+        """
+        try:
+            mode = (self._config.get_str("title_translate_mode") or "").strip().lower()
+        except Exception:  # noqa: BLE001 - 配置读取失败按默认策略
+            mode = ""
+        return mode if mode in ("off", "manual", "done_only", "auto") else "auto"
+
     def _translate_pending_titles(self, limit: int = 24) -> None:
-        """后台补一批标题译文（引擎就绪后调用；已有任务在跑就跳过）。"""
+        """后台补一批标题译文（引擎就绪后调用；已有任务在跑就跳过）。
+
+        - off：完全不补
+        - manual：不批量补（只在打开/译完单篇时补那一篇）
+        - done_only：只给已有译文的论文补标题
+        - auto：按批补
+        """
+        mode = self._title_mode()
+        if mode in ("off", "manual"):
+            return
         worker = getattr(self, "_title_worker", None)
         if worker is not None:
-            worker.start(limit=limit)
+            worker.start(limit=limit, only_translated=(mode == "done_only"))
 
     def _translate_active_title(self) -> None:
-        """单篇：翻译完成后立刻补这一篇的标题译文。"""
+        """单篇：打开文档 / 翻译完成后补这一篇的标题译文（manual 也允许）。"""
+        if self._title_mode() == "off":
+            return
         tab = self._active_doc_tab()
         doc_id = int(getattr(tab, "doc_id", 0) or 0) if tab is not None else 0
         if not doc_id:
@@ -1869,6 +1891,8 @@ class MainWindow(
         self._open_document(doc_id)
         if self._active_doc_tab() is not None:
             self._go_reader()
+        # 打开即顺手补这一篇的标题译文（manual 策略下也生效，见 _translate_active_title）
+        self._translate_active_title()
 
     def _rough_sidecar_path(self, tab) -> Path:
         """粗译缓存落位：已入库文档放自己的目录，未入库退化为旧 output 布局。"""
