@@ -20,7 +20,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QObject, QRectF, Qt
-from PySide6.QtGui import QColor, QIcon, QPainter, QPixmap
+from PySide6.QtGui import QColor, QGuiApplication, QIcon, QPainter, QPixmap
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import QAbstractButton
 
@@ -39,13 +39,34 @@ ICON_DIR = _data_root() / "resources" / "icons"
 # 模板色：icons/ 下 SVG 的原始填充色（加载时统一替换为目标颜色）
 _TEMPLATE_COLORS = ("#8b6914", "#d4a853")
 
-_pixmap_cache: dict[tuple[str, str, int], QPixmap] = {}
+_pixmap_cache: dict[tuple[str, str, int, float], QPixmap] = {}
+
+
+def device_ratio() -> float:
+    """当前屏幕的 devicePixelRatio（125% 缩放 = 1.25）。
+
+    图标模糊的根因就在这里：以前按 size 逻辑像素画一张位图就交给 Qt，
+    高分屏下被整体放大 -> 边缘发虚。必须按物理像素渲染再标注 DPR。
+    """
+    app = QGuiApplication.instance()
+    screen = app.primaryScreen() if app is not None else None
+    if screen is None:
+        return 1.0
+    try:
+        return max(1.0, float(screen.devicePixelRatio()))
+    except Exception:  # noqa: BLE001 - 取不到就按 1.0 处理
+        return 1.0
 
 
 def svg_pixmap(name: str, color: QColor | str, size: int = 18) -> QPixmap:
-    """渲染单色 SVG 为指定颜色的 QPixmap（带缓存）。"""
+    """渲染单色 SVG 为指定颜色的 QPixmap（按 devicePixelRatio 渲染，带缓存）。
+
+    size 是**逻辑**像素（16/20/24 三档）；位图按 size*DPR 生成并标注 DPR，
+    这样 125%/150% 缩放下图标仍是清晰矢量边缘，而不是被插值放大。
+    """
     hex_color = QColor(color).name()
-    key = (name, hex_color, size)
+    ratio = device_ratio()
+    key = (name, hex_color, size, round(ratio, 3))
     cached = _pixmap_cache.get(key)
     if cached is not None:
         return cached
@@ -55,10 +76,12 @@ def svg_pixmap(name: str, color: QColor | str, size: int = 18) -> QPixmap:
         data = data.replace(template, hex_color)
 
     renderer = QSvgRenderer(data.encode("utf-8"))
-    pixmap = QPixmap(size, size)
+    pixmap = QPixmap(max(1, round(size * ratio)), max(1, round(size * ratio)))
     pixmap.fill(Qt.GlobalColor.transparent)
+    pixmap.setDevicePixelRatio(ratio)
     painter = QPainter(pixmap)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+    # 标注 DPR 后，QPainter 的坐标系是逻辑像素，所以这里仍画 size x size
     renderer.render(painter, QRectF(0, 0, size, size))
     painter.end()
 

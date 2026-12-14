@@ -544,7 +544,9 @@ class MainWindow(
         self._minimap_btn.clicked.connect(lambda: self._minimap and self._minimap.toggle())
         layout.addWidget(self._minimap_btn)
 
-        self._translate_quick_btn = self._tool_button("translate", "即时翻译选中文本")
+        self._translate_quick_btn = self._tool_button(
+            "quick-translate", "即时翻译选中文本"
+        )
         self._translate_quick_btn.clicked.connect(self._open_quick_translate)
         layout.addWidget(self._translate_quick_btn)
 
@@ -572,7 +574,9 @@ class MainWindow(
         layout.addWidget(self._open_btn)
 
         # 每页唯一主行动：翻译当前文档（实心强调底）
-        self._translate_toolbar_btn = self._tool_button("translate", "翻译这篇", text="翻译", role="primary")
+        self._translate_toolbar_btn = self._tool_button(
+            "generate", "翻译这篇", text="翻译", role="primary"
+        )
         self._translate_toolbar_btn.setEnabled(False)
         layout.addWidget(self._translate_toolbar_btn)
 
@@ -660,21 +664,6 @@ class MainWindow(
         self._tool_buttons.append(btn)
         return btn
 
-    # ── 工具栏 / 标签行按钮工厂 ──────────────────────────────
-
-    def _tool_button(
-        self,
-        icon_name: str,
-        tooltip: str = "",
-        text: str = "",
-        role: str = "secondary",
-    ) -> ToolbarButton:
-        """标题栏按钮（§6.6）：图标取色/悬停/选中态由组件与全局 QSS 负责。"""
-        btn = ToolbarButton(icon_name, text, tooltip=tooltip, role=role)
-        btn.setFixedHeight(28)
-        self._tool_buttons.append(btn)
-        return btn
-
     def _view_toggle(
         self, icon_name: str, text: str, tooltip: str, slot=None
     ) -> ToolbarButton:
@@ -729,14 +718,14 @@ class MainWindow(
             "document", "原文", "查看原始文档", self._on_view_source
         )
         self._view_result_btn = self._view_toggle(
-            "web", "译文", "查看翻译结果", self._on_view_result
+            "translate", "译文", "查看翻译结果", self._on_view_result
         )
         layout.addWidget(self._view_source_btn)
         layout.addWidget(self._view_result_btn)
 
         # 粗糙翻译：单按钮三态（原文 → 开始/复用 → 译文；再点回原文）
         self._rough_btn = self._view_toggle(
-            "translate", "粗糙翻译", "粗糙翻译：点击切换到译文；再点切回原文"
+            "rough", "粗糙翻译", "粗糙翻译：点击切换到译文；再点切回原文"
         )
         self._rough_btn.setEnabled(False)
         self._rough_btn.toggled.connect(self._on_rough_toggled)
