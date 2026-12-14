@@ -16,7 +16,8 @@
 - 状态徽标：RADIUS_SM 小圆角矩形 ＋ 6px 语义圆点 ＋ TYPE_MICRO，横向内距 6、纵向 0，
   语义 *_muted 底 ＋ 28% 同色描边；组件库 StatusBadge 仍是胶囊（其它页面在用），
   书架行内自绘，取色与它同源；
-- 内容框：页头 / 筛选条 / 列表共用 CONTENT_MAX_WIDTH 的同一栏，避免文字横跨整屏；
+- 三栏：分类侧栏（集合树 + 标签，自绘画布）｜列表｜论文信息面板，只用 1px 竖线分隔；
+  外壳框按窗口宽分档（shelf_frame），页头内缩让出侧栏宽，书名与页头标题仍同一竖轴；
 - 右侧 25%：固定宽 300 的「论文信息」面板（1px 竖线分隔、只读、不新增查询；
   书目字段按重要性排「出处 → DOI → 摘要」，缺项整行不占位）；
 - 行分隔：hairline 的 subtle 档（同 Divider(tone="subtle") 的 140 alpha），末行无；
@@ -31,6 +32,7 @@ refresh 后与滚动停手时按可见行范围批量 request()，就绪后只�
 
 from __future__ import annotations
 
+import bisect
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -79,15 +81,17 @@ from src.ui.base.components import (
     refresh_theme_tree,
     theme,
 )
-from src.ui.base.icon_factory import svg_icon
+from src.ui.base.icon_factory import svg_icon, svg_pixmap
 from src.ui.base.theme import (
     CONTROL_HEIGHT_SM,
     HAIRLINE,
     ICON_SM,
+    ICON_XS,
     LINE_HEIGHT_NORMAL,
     LINE_HEIGHT_SNUG,
     RADIUS_SM,
     ROW_HEIGHT_SHELF,
+    ROW_HEIGHT_SM,
     SPACE_LG,
     SPACE_MD,
     SPACE_SM,
@@ -116,23 +120,53 @@ logger = logging.getLogger(__name__)
 # 实测约 3ms，合成一条后 refresh 回到基线水平
 _ROLE_ROW = Qt.ItemDataRole.UserRole
 
-# ── 内容框 ────────────────────────────────────────────────────
-# 书架是文档型界面：正文按「栏」排，不铺满整个窗口。页头、筛选条、列表行
-# 三处共用同一个内容框宽度，书名左缘与页头标题落在同一条 x 轴上（§7.1 第三笔）。
-CONTENT_MAX_WIDTH = 1120       # 内容框最大宽（1080~1150 区间，取居中值）
+# ── 书架外壳框（侧栏 | 列表 | 论文信息 三栏）─────────────────
+# 书架从「单栏书单」变成 Zotero 式三栏之后，内容框不再是 1120 的阅读栏：
+# 232 侧栏 ＋ 弹性列表 ＋ 300 信息面板 各司其职，硬压到 1120 只会把列表挤到
+# 590（比改造前更窄，正是老大抱怨「找不到那篇论文」的反面）。所以外壳框按宽度
+# 分档，优先保列表可用宽（_LIST_MIN_W），其次才压信息面板。
+_SHELF_INSET_WIDE = SPACE_LG     # ≥1200：页边 16（1440 下列表可视 865）
+_SHELF_INSET_NARROW = SPACE_SM   # <1000：页边 8（900 最小窗口下列表可视 423）
+_SHELF_WIDE_MIN_W = 1200         # 宽屏分界（232 侧栏 + 300 信息面板）
+_SHELF_MID_MIN_W = 1000          # 中屏分界（200 侧栏 + 300 信息面板）
+_SIDEBAR_W = 232                 # 侧栏宽（含内部滚动条，不含右侧 1px 竖线）
+_SIDEBAR_W_MIN = 200             # 中/窄屏把侧栏收窄
+_INFO_W_MIN = 250                # 窄屏信息面板收窄（仍放得下 120 封面 + 内距 24）
+_LIST_MIN_W = 420                # 列表「可视宽」硬下限（不含滚动条）
+_LIST_SCROLLBAR_W = 10           # 全局 QSS 的滚动条宽：算可用宽时必须扣掉
+
+
+def shelf_frame(total_width: int) -> tuple[int, int, int]:
+    """书架的 (内容框内缩, 侧栏宽, 论文信息面板宽)。
+
+    三档：≥1200 页边 16 / 侧栏 232 / 面板 300；1000~1199 侧栏收 200；
+    <1000（900 最小窗口）页边 8、面板收 250。剩余宽度先给列表：任何宽度下
+    列表「可视宽」都不低于 _LIST_MIN_W（900 → 423，1440 → 865，都按扣掉滚动条
+    之后算），真压不下时先压面板、再交给窗口最小宽度兜底。
+    """
+    width = int(total_width)
+    if width >= _SHELF_WIDE_MIN_W:
+        inset, sidebar, info = _SHELF_INSET_WIDE, _SIDEBAR_W, _INFO_W
+    elif width >= _SHELF_MID_MIN_W:
+        inset, sidebar, info = _SHELF_INSET_WIDE, _SIDEBAR_W_MIN, _INFO_W
+    else:
+        inset, sidebar, info = _SHELF_INSET_NARROW, _SIDEBAR_W_MIN, _INFO_W_MIN
+    room = (
+        width - 2 * inset - sidebar - HAIRLINE - _LIST_MIN_W - _LIST_SCROLLBAR_W
+    )
+    if width > 0 and room < info:
+        info = max(_INFO_W_MIN, room)
+    return inset, sidebar, info
+
+
+def shelf_inset(total_width: int) -> int:
+    """书架内容框左右内缩量（页头与侧栏左缘共用同一条竖轴）。"""
+    return shelf_frame(total_width)[0]
 
 
 def content_inset(total_width: int) -> int:
-    """内容框左右内缩量（px）。
-
-    内容框 = min(窗口宽 - 2xSPACE_XXL, CONTENT_MAX_WIDTH)，居中放置：
-    宽屏时两侧留白各占余额一半，窄屏时退化为 SPACE_XXL 的页边，文字永不贴边。
-    """
-    if total_width <= 0:
-        return SPACE_XXL
-    if total_width - 2 * SPACE_XXL >= CONTENT_MAX_WIDTH:
-        return (total_width - CONTENT_MAX_WIDTH) // 2
-    return SPACE_XXL
+    """兼容旧名：改造前的调用点仍拿到同一个内缩量（书架外壳框的第一项）。"""
+    return shelf_inset(total_width)
 
 
 # ── 行内几何（§6.1 带封面行，全部为令牌或其派生） ────────────
@@ -936,6 +970,12 @@ class _DocumentInfoPanel(QWidget):
     def set_cover_loader(self, loader: CoverLoader) -> None:
         self._loader = loader
 
+    def set_panel_width(self, width: int) -> None:
+        """窄窗口下整体收窄：内容仍是同一套排版，只是可用宽度变小。"""
+        width = max(_INFO_W_MIN, int(width))
+        if width != self.width():
+            self.setFixedWidth(width)
+
     def doc_id(self) -> int:
         return self._doc_id
 
@@ -1045,6 +1085,16 @@ QListWidget#dsShelfList {{
     border: none;
     outline: none;
 }}
+QWidget#dsFacetSidebar {{
+    background: transparent;
+}}
+QWidget#dsFacetCanvas {{
+    background: transparent;
+}}
+QScrollArea#dsFacetScroll {{
+    background: transparent;
+    border: none;
+}}
 """
 
 
@@ -1097,6 +1147,473 @@ class _StatusFilter(QWidget):
         self.changed.emit(key)
 
 
+# ═══════════════════════════════════════════════════════════════
+# 左侧分类侧栏（Zotero 集合树 + 标签）
+# ═══════════════════════════════════════════════════════════════
+# 为什么自绘：真实 Zotero 库有 60 个集合 / 455 个标签，按「一行一个控件」建树
+# 就是 500+ 个 QWidget，创建要几十毫秒，refresh 必然掉出 20ms 预算；而且侧栏要
+# 随窗口宽度重算省略号，控件方案还得逐行 setText。这里与列表同一套做法：**一个
+# 画布画所有行**，行数据是轻量 _FacetRow，折叠/展开只是重算行表（60 行 <0.1ms）。
+# 标签默认只渲染前 _TAG_PREVIEW 条（facets 已按 count 降序）＋「显示全部」一行，
+# 展开也不建控件，只是把 455 行一起画出来 —— 滚动交给外层 QScrollArea。
+
+_SIDEBAR_ROW_H = ROW_HEIGHT_SM      # 32：主题里就是「侧栏导航行」
+_SIDEBAR_GROUP_H = SPACE_XL         # 24：分组标题行（「集合」「标签」）
+_SIDEBAR_INDENT = SPACE_MD          # 集合每级缩进 12
+_SIDEBAR_PAD_X = SPACE_MD           # 行内左右内距 12
+_SIDEBAR_PAD_TOP = SPACE_SM         # 首行上方留白 8
+_SIDEBAR_PAD_BOTTOM = SPACE_LG      # 末行下方留白 16
+_SIDEBAR_CHEVRON = ICON_XS          # 展开符号 14（icon_factory 渲染的 chevron）
+_SIDEBAR_CHEVRON_GAP = SPACE_XS     # 符号 → 文字 4
+_SIDEBAR_COUNT_GAP = SPACE_MD       # 文字 → 计数 12（省略号后要留出呼吸）
+_TAG_PREVIEW = 60                   # 标签首屏最多渲染条数（455 条全画也能滚）
+
+_SELECTION_ALL: tuple = ("all",)            # 全部 = 清空分类筛选
+_SELECTION_UNSORTED: tuple = ("unsorted",)  # 未归类 = 没进任何集合
+
+
+@dataclass(slots=True)
+class _FacetRow:
+    """侧栏一行：分组标题 / 固定入口 / 集合节点 / 标签 / 「显示全部」。
+
+    行只是绘制数据，不是控件 —— 60 行与 500 行的构造成本都在微秒级，
+    这就是 refresh 能守住 20ms 的原因（delegate 之于列表，同理）。
+    """
+
+    kind: str                  # group | entry | collection | tag | more
+    label: str
+    count: int = -1            # <0 表示不显示计数（分组标题 / 疑似「收起」行）
+    depth: int = 0             # 集合层级（每级缩进 12）
+    key: tuple | None = None   # 选中主键：("all",)/("unsorted",)/("collection",id)/("tag",name)
+    expandable: bool = False   # 有子集合才有展开符号
+    expanded: bool = False
+    height: int = _SIDEBAR_ROW_H
+
+
+class _FacetCanvas(QWidget):
+    """侧栏画布：一次画完所有行，点击 / hover 自己算命中行（不建控件）。"""
+
+    row_pressed = Signal(object)     # 行主键（选中）
+    toggle_pressed = Signal(object)  # 集合主键（展开 / 折叠）
+    more_pressed = Signal()          # 「显示全部 / 收起」
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("dsFacetCanvas")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)     # 无 focus 矩形
+        self.setMouseTracking(True)                    # hover 态
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self._rows: list[_FacetRow] = []
+        self._tops: list[int] = []
+        self._selection: tuple | None = _SELECTION_ALL
+        self._hover = -1
+        self._font_label = create_body_font(TYPE_META, WEIGHT_REGULAR)
+        self._font_label_on = create_body_font(TYPE_META, WEIGHT_MEDIUM)
+        self._font_group = create_body_font(TYPE_MICRO, WEIGHT_MEDIUM)
+        self._font_count = create_body_font(TYPE_MICRO, WEIGHT_REGULAR)
+        self._fm_label = QFontMetrics(self._font_label)
+        self._fm_label_on = QFontMetrics(self._font_label_on)
+        self._fm_count = QFontMetrics(self._font_count)
+
+    # ── 数据 ────────────────────────────────────────────────
+
+    def set_rows(self, rows: list[_FacetRow]) -> None:
+        """换行表（facets 变化 / 折叠展开时）：几十条轻量对象，不碰控件。"""
+        self._rows = rows
+        tops: list[int] = []
+        y = _SIDEBAR_PAD_TOP
+        for row in rows:
+            tops.append(y)
+            y += row.height
+        self._tops = tops
+        self._hover = min(self._hover, len(rows) - 1)
+        total = (y + _SIDEBAR_PAD_BOTTOM) if rows else 0
+        if self.minimumHeight() != total:
+            self.setMinimumHeight(total)
+            self.updateGeometry()
+        self.update()
+
+    def set_selection(self, selection: tuple | None) -> None:
+        if selection == self._selection:
+            return
+        self._selection = selection
+        self.update()
+
+    # ── 绘制 ────────────────────────────────────────────────
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if not self._rows:
+            return
+        tp = theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        width = self.width()
+        top_edge = event.rect().top()
+        bottom_edge = event.rect().bottom()
+        start = max(0, self._row_index_at(top_edge))
+        for index in range(start, len(self._rows)):
+            top = self._tops[index]
+            if top > bottom_edge:
+                break
+            self._paint_row(painter, index, top, width, tp)
+        painter.end()
+
+    def _paint_row(self, painter: QPainter, index: int, top: int, width: int, tp) -> None:
+        row = self._rows[index]
+        height = row.height
+
+        # 分组标题：TYPE_MICRO / text_disabled，只做分区标签，不可点
+        if row.kind == "group":
+            painter.setFont(self._font_group)
+            painter.setPen(tp.text_disabled)
+            painter.drawText(
+                QRect(
+                    _SIDEBAR_PAD_X,
+                    top + SPACE_XS,
+                    max(0, width - 2 * _SIDEBAR_PAD_X),
+                    max(0, height - SPACE_XS),
+                ),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                row.label,
+            )
+            return
+
+        selected = row.key is not None and row.key == self._selection
+        if selected:
+            # 与列表行同一套选中语义：accent_soft 底 ＋ 左缘 2px 金条（不做整块金底）
+            painter.fillRect(QRect(0, top, width, height), tp.accent_soft)
+            painter.fillRect(QRect(0, top, _BAR_W, height), tp.accent)
+        elif index == self._hover:
+            painter.fillRect(QRect(0, top, width, height), tp.surface_hover)
+
+        left = _SIDEBAR_PAD_X
+        if row.kind == "collection":
+            left += row.depth * _SIDEBAR_INDENT
+            if row.expandable:
+                name = "chevron-down" if row.expanded else "chevron-right"
+                painter.drawPixmap(
+                    QRect(
+                        left,
+                        top + (height - _SIDEBAR_CHEVRON) // 2,
+                        _SIDEBAR_CHEVRON,
+                        _SIDEBAR_CHEVRON,
+                    ),
+                    svg_pixmap(name, tp.text_secondary, _SIDEBAR_CHEVRON),
+                )
+            # 叶子集合也占同样的符号位：同层文字左缘必须对齐（树的基本契约）
+            left += _SIDEBAR_CHEVRON + _SIDEBAR_CHEVRON_GAP
+
+        right = width - _SIDEBAR_PAD_X
+        if row.count >= 0:
+            text = str(row.count)
+            count_w = self._fm_count.horizontalAdvance(text)
+            painter.setFont(self._font_count)
+            painter.setPen(tp.text_disabled)
+            painter.drawText(
+                QRect(right - count_w, top, count_w, height),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                text,
+            )
+            right -= count_w + _SIDEBAR_COUNT_GAP
+
+        avail = right - left
+        if avail <= 0:
+            return
+        painter.setFont(self._font_label_on if selected else self._font_label)
+        painter.setPen(tp.text_primary if selected else tp.text_secondary)
+        metrics = self._fm_label_on if selected else self._fm_label
+        painter.drawText(
+            QRect(left, top, avail, height),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            metrics.elidedText(row.label, Qt.TextElideMode.ElideRight, avail),
+        )
+
+    # ── 命中与交互 ──────────────────────────────────────────
+
+    def _row_index_at(self, y: int) -> int:
+        """命中行：行表 y 递增，二分定位（即使 455 条标签展开也不线性扫）。"""
+        if not self._rows:
+            return -1
+        index = bisect.bisect_right(self._tops, y) - 1
+        if index < 0 or index >= len(self._rows):
+            return -1
+        if y >= self._tops[index] + self._rows[index].height:
+            return -1
+        return index
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        point = event.position().toPoint()
+        index = self._row_index_at(point.y())
+        if index < 0:
+            return
+        row = self._rows[index]
+        if row.kind == "group":
+            return
+        if row.kind == "more":
+            self.more_pressed.emit()
+            return
+        if row.kind == "collection" and row.expandable and row.key is not None:
+            # 只有展开符号那一小段是折叠/展开，行其余区域仍然是「选中该集合」
+            chevron_left = _SIDEBAR_PAD_X + row.depth * _SIDEBAR_INDENT
+            span = _SIDEBAR_CHEVRON + _SIDEBAR_CHEVRON_GAP
+            if chevron_left <= point.x() <= chevron_left + span:
+                self.toggle_pressed.emit(row.key)
+                return
+        if row.key is not None:
+            self.row_pressed.emit(row.key)
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        index = self._row_index_at(event.position().toPoint().y())
+        if index != self._hover:
+            self._hover = index
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().leaveEvent(event)
+        if self._hover != -1:
+            self._hover = -1
+            self.update()
+
+    def refresh_theme(self) -> None:
+        self.update()
+
+
+class _FacetSidebar(QWidget):
+    """左侧分类栏：集合树（可折叠）＋ 标签（默认前 60 条，可展开全部）。
+
+    只读、无输入框；整块在一个 QScrollArea 里滚动（滚动条样式走全局 QSS）。
+    选中态与列表行同一套语义：accent_soft 底 ＋ 左缘 2px 金条。
+    对外只暴露三件事：set_facets() 灌数据、selection()/query_args() 给列表用、
+    selection_changed 通知面板重建列表（侧栏自身不重建）。
+    """
+
+    selection_changed = Signal(object)   # 选中主键（tuple）
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setObjectName("dsFacetSidebar")
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setFixedWidth(_SIDEBAR_W)
+        self._facets: dict = {}
+        self._selection: tuple = _SELECTION_ALL
+        self._expanded: set[int] = set()   # 展开的集合 id
+        self._tags_expanded = False
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        self._scroll = QScrollArea(self)
+        self._scroll.setObjectName("dsFacetScroll")
+        self._scroll.setWidgetResizable(True)
+        self._scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self._scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self._scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self._scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        layout.addWidget(self._scroll, 1)
+
+        self._canvas = _FacetCanvas()
+        self._canvas.row_pressed.connect(self._on_row_pressed)
+        self._canvas.toggle_pressed.connect(self._on_toggle)
+        self._canvas.more_pressed.connect(self._on_more)
+        self._scroll.setWidget(self._canvas)
+
+    # ── 数据 ────────────────────────────────────────────────
+
+    def set_facets(self, facets: dict) -> None:
+        """灌入 facets()（面板一次算好）：保留展开状态与选中态后重算行表。"""
+        self._facets = facets or {}
+        self._prune_expanded()
+        self._rebuild()
+
+    def selection(self) -> tuple:
+        return self._selection
+
+    def set_selection(self, selection: tuple, *, notify: bool = False) -> None:
+        if selection == self._selection:
+            return
+        self._selection = selection
+        self._canvas.set_selection(selection)
+        self._rebuild()          # 选中集合时它可能藏在折叠分支里，得先铺开
+        self._ensure_selection_visible()
+        if notify:
+            self.selection_changed.emit(selection)
+
+    def query_args(self) -> dict[str, object]:
+        """选中项 → documents.list 参数（「全部」= 空字典，即清空分类筛选）。"""
+        kind = self._selection[0] if self._selection else "all"
+        if kind == "collection" and len(self._selection) > 1:
+            return {"collection_id": int(self._selection[1])}
+        if kind == "tag" and len(self._selection) > 1:
+            return {"tag": str(self._selection[1])}
+        if kind == "unsorted":
+            return {"uncategorized": True}
+        return {}
+
+    def refresh_theme(self) -> None:
+        self._canvas.refresh_theme()
+
+    # ── 行表 ────────────────────────────────────────────────
+
+    @staticmethod
+    def _walk(nodes):
+        for node in nodes:
+            yield node
+            yield from _FacetSidebar._walk(node.get("children") or [])
+
+    def _prune_expanded(self) -> None:
+        """默认展开顶层：只在还没有任何展开记录时自动铺开 7 个顶层集合。"""
+        alive = {int(node["id"]) for node in self._walk(self._facets.get("tree") or [])}
+        self._expanded &= alive
+        if not self._expanded:
+            for node in self._facets.get("tree") or []:
+                if node.get("children"):
+                    self._expanded.add(int(node["id"]))
+
+    def _expand_ancestors(self, target: int) -> None:
+        """选中的集合若在折叠分支里，把它的祖先逐级展开（点完要看得见自己在哪）。"""
+
+        def find(nodes, trail: list[int]) -> list[int] | None:
+            for node in nodes:
+                if int(node["id"]) == target:
+                    return trail
+                found = find(node.get("children") or [], trail + [int(node["id"])])
+                if found is not None:
+                    return found
+            return None
+
+        path = find(self._facets.get("tree") or [], [])
+        if path:
+            self._expanded.update(path)
+
+    def _rebuild(self) -> None:
+        tree = self._facets.get("tree") or []
+        tags = self._facets.get("tags") or []
+        if not self._selection_exists(tree, tags):
+            # 选中的集合/标签已不在库里（重新同步后）：退回「全部」，不留悬空筛选态
+            self._selection = _SELECTION_ALL
+        if self._selection[0] == "collection":
+            self._expand_ancestors(int(self._selection[1]))
+
+        rows: list[_FacetRow] = [
+            _FacetRow("entry", "全部", int(self._facets.get("total", 0)), key=_SELECTION_ALL),
+            _FacetRow(
+                "entry", "未归类", int(self._facets.get("unsorted", 0)),
+                key=_SELECTION_UNSORTED,
+            ),
+        ]
+        if tree:
+            rows.append(_FacetRow("group", "集合", height=_SIDEBAR_GROUP_H))
+            self._append_tree(rows, tree, 0)
+        if tags:
+            rows.append(_FacetRow("group", "标签", height=_SIDEBAR_GROUP_H))
+            shown = list(tags if self._tags_expanded else tags[:_TAG_PREVIEW])
+            if self._selection[0] == "tag":
+                name = str(self._selection[1])
+                if all(str(tag.get("name")) != name for tag in shown):
+                    extra = next(
+                        (tag for tag in tags if str(tag.get("name")) == name), None
+                    )
+                    if extra is not None:
+                        shown.append(extra)
+            for tag in shown:
+                name = str(tag.get("name") or "")
+                rows.append(
+                    _FacetRow("tag", name, int(tag.get("count", 0)), key=("tag", name))
+                )
+            if len(tags) > _TAG_PREVIEW:
+                rows.append(
+                    _FacetRow(
+                        "more",
+                        "收起" if self._tags_expanded else "显示全部",
+                        -1 if self._tags_expanded else len(tags),
+                    )
+                )
+        self._canvas.set_selection(self._selection)
+        self._canvas.set_rows(rows)
+        self._ensure_selection_visible()
+
+    def _ensure_selection_visible(self) -> None:
+        """选中行不在视野内时最小滚动把它带进来（在视野内就一动不动）。
+
+        场景：用户滚到标签区点了某个标签，再点回上面的集合 —— 不滚的话选中态
+        虽然在，但看不见，「点完不知道自己在哪」。只在真正越界时才滚，所以点
+        可见行不会跳。
+        """
+        canvas = self._canvas
+        top_of_row = -1
+        height = 0
+        for index, row in enumerate(canvas._rows):
+            if row.key == self._selection:
+                top_of_row = canvas._tops[index]
+                height = row.height
+                break
+        if top_of_row < 0:
+            return
+        bar = self._scroll.verticalScrollBar()
+        view_h = self._scroll.viewport().height()
+        if view_h <= 0:            # 尚未布局，等下一次
+            return
+        view_top = bar.value()
+        if top_of_row < view_top:
+            bar.setValue(top_of_row)
+        elif top_of_row + height > view_top + view_h:
+            bar.setValue(min(top_of_row + height - view_h, bar.maximum()))
+
+    def _selection_exists(self, tree: list, tags: list) -> bool:
+        kind = self._selection[0] if self._selection else "all"
+        if kind == "collection":
+            target = int(self._selection[1])
+            return any(int(node["id"]) == target for node in self._walk(tree))
+        if kind == "tag":
+            name = str(self._selection[1])
+            return any(str(tag.get("name")) == name for tag in tags)
+        return kind in ("all", "unsorted")
+
+    def _append_tree(self, rows: list[_FacetRow], nodes: list, depth: int) -> None:
+        for node in nodes:
+            collection_id = int(node["id"])
+            kids = node.get("children") or []
+            expanded = collection_id in self._expanded
+            rows.append(
+                _FacetRow(
+                    "collection",
+                    str(node.get("name") or ""),
+                    int(node.get("count", 0)),
+                    depth=depth,
+                    key=("collection", collection_id),
+                    expandable=bool(kids),
+                    expanded=expanded,
+                )
+            )
+            if kids and expanded:
+                self._append_tree(rows, kids, depth + 1)
+
+    # ── 交互 ────────────────────────────────────────────────
+
+    def _on_row_pressed(self, key: object) -> None:
+        if isinstance(key, tuple):
+            self.set_selection(key, notify=True)
+
+    def _on_toggle(self, key: object) -> None:
+        if not isinstance(key, tuple) or len(key) < 2:
+            return
+        collection_id = int(key[1])
+        if collection_id in self._expanded:
+            self._expanded.discard(collection_id)
+        else:
+            self._expanded.add(collection_id)
+        self._rebuild()
+
+    def _on_more(self) -> None:
+        self._tags_expanded = not self._tags_expanded
+        self._rebuild()
+
+
 class LibraryPanel(QWidget):
     """书架：读 documents 表，双击打开，右键移入回收站。"""
 
@@ -1104,6 +1621,7 @@ class LibraryPanel(QWidget):
     selection_changed = Signal(int)      # 当前选中篇数（批量操作按钮的可用态）
     rough_selected = Signal(int)         # doc_id
     about_to_delete = Signal(int)        # doc_id（删除前先释放 viewer 句柄）
+    counts_changed = Signal(int, int)    # (显示篇数, 总篇数)：页头计数跟着筛选走
 
     def __init__(self, library: Library, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1112,9 +1630,14 @@ class LibraryPanel(QWidget):
         self._total = 0
         self._shown = 0
         self._theme_refreshing = False
-        self._inset = content_inset(0)
+        self._inset = shelf_inset(0)
         self._bar_layout: QHBoxLayout | None = None
         self._content_layout: QHBoxLayout | None = None
+        # facets() 一次算好缓存：列表刷新（切分类 / 搜索 / 状态）不再碰数据层
+        self._facets: dict = {}
+        self._facets_signature = -1
+        self._sidebar: _FacetSidebar | None = None
+        self._sidebar_divider: Divider | None = None
         # 列表下标 → (doc_id, uid, source_path)：封面按可见行批量请求时用，避免 QVariant 往返
         self._doc_refs: list[tuple[int, str, str]] = []
         # doc_id → (Document, 状态文案, 语义档)：右侧信息面板只读这份行数据，
@@ -1196,19 +1719,26 @@ class LibraryPanel(QWidget):
         self._empty = EmptyState("shelf", "书架还是空的")
         self._empty.setVisible(False)
 
-        # ── 第三笔：左 = 列表（纵向滑读）／右 = 论文信息（F 型右 25%）──
+        # ── 第三笔：左 = 分类侧栏／中 = 列表（纵向滑读）／右 = 论文信息 ──
         list_host = QVBoxLayout()
         list_host.setContentsMargins(0, 0, 0, 0)
         list_host.setSpacing(0)
         list_host.addWidget(self._list, 1)
         list_host.addWidget(self._empty, 1)
 
+        # 侧栏是 Zotero 集合/标签入口；没有分类数据时整条收起（不留空壳）
+        self._sidebar = _FacetSidebar(self)
+        self._sidebar.selection_changed.connect(self._on_facet_changed)
+
         content = QHBoxLayout()
         content.setContentsMargins(self._inset, 0, self._inset, 0)
         content.setSpacing(0)
         self._content_layout = content
+        content.addWidget(self._sidebar, 0)
+        # 三栏只用 1px 竖线分隔，不用色块（§5.3 描边是唯一的层次手段）
+        self._sidebar_divider = Divider("vertical")
+        content.addWidget(self._sidebar_divider, 0)
         content.addLayout(list_host, 1)
-        # 分区只用 1px 竖线，不用色块（§5.3 描边是唯一的层次手段）
         content.addWidget(Divider("vertical"), 0)
 
         self._info = _DocumentInfoPanel(self)
@@ -1239,7 +1769,7 @@ class LibraryPanel(QWidget):
     def _sync_content_frame(self) -> None:
         if self._bar_layout is None:      # 构造尚未完成
             return
-        inset = content_inset(self.width())
+        inset, sidebar_w, info_w = shelf_frame(self.width())
         if inset != self._inset:
             self._inset = inset
             self._bar_layout.setContentsMargins(inset, 0, inset, 0)
@@ -1247,15 +1777,64 @@ class LibraryPanel(QWidget):
                 self._content_layout.setContentsMargins(inset, 0, inset, 0)
             self._delegate.set_content_inset(0)
             self._list.viewport().update()
+        # 三栏宽度随窗口重算：侧栏 232↔200、信息面板 300↔260，列表吃剩下的
+        if self._sidebar is not None and self._sidebar.width() != sidebar_w:
+            self._sidebar.setFixedWidth(sidebar_w)
+        if self._info is not None:
+            self._info.set_panel_width(info_w)
         # 尺寸变化会改变可见行范围：每次都重新排队一次封面（已缓存的直接跳过）
         QTimer.singleShot(0, self._request_visible_covers)
 
     # ── 数据 ───────────────────────────────────────────────
 
     def refresh(self) -> None:
-        """重新查询文档库并重建列表（一次 SQL ＋ 一次产物扫描，不 stat 目录）。"""
+        """重新查询文档库：facets 与列表各一次 SQL（449 篇下仍 <20ms）。"""
+        self._refresh_facets()
+        self._refresh_rows()
+
+    def _refresh_facets(self, *, force: bool = False) -> None:
+        """侧栏数据：facets() 算一次就缓存，列表刷新不重复查。
+
+        缓存键是文档总数：只有书架增删（导入 / 回收站）才需要重算集合树与标签
+        计数，切分类 / 搜索 / 状态都不碰它。侧栏只在这一步重建行表；切分类走
+        _refresh_rows，侧栏的滚动位置、展开状态、选中态都不动 —— 这正是
+        「点完还知道自己在哪」的实现基础。
+        """
+        if self._sidebar is None:
+            return
+        try:
+            signature = self._lib.documents.count()
+        except Exception:  # noqa: BLE001 - 取不到就每次都重算
+            signature = -1
+        if not force and self._facets and signature == self._facets_signature:
+            return
+        try:
+            facets = self._lib.taxonomy.facets()
+        except Exception:  # noqa: BLE001 - 分类读不到不该拖垮书架
+            logger.debug("读取集合/标签失败", exc_info=True)
+            facets = {
+                "tree": [],
+                "tags": [],
+                "total": 0,
+                "assigned": 0,
+                "unsorted": 0,
+            }
+            signature = -1          # 失败不写缓存键：下一次 refresh 再试
+        self._facets = facets
+        self._facets_signature = signature
+        has_facets = self.has_facets()
+        self._sidebar.set_facets(facets)
+        self._sidebar.setVisible(has_facets)
+        if self._sidebar_divider is not None:
+            self._sidebar_divider.setVisible(has_facets)
+        if not has_facets:
+            # 非 Zotero 书架：无分类可筛，清掉可能残留的悬空选中
+            self._sidebar.set_selection(_SELECTION_ALL)
+
+    def _refresh_rows(self) -> None:
+        """按「搜索 ＋ 状态 ＋ 分类」重建列表项（切分类只走这里）。"""
         docs = self._lib.documents.list(
-            query=self._query, sort="recent", limit=_LIST_LIMIT
+            query=self._query, sort="recent", limit=_LIST_LIMIT, **self._facet_query()
         )
         done_ids = self._lib.translations.doc_ids_with_output()
         try:
@@ -1311,9 +1890,18 @@ class LibraryPanel(QWidget):
         # 重建列表会清空选中：右侧面板同步回空态（不重建表格，只换一块）
         self._sync_info_panel()
 
+        # 页头计数跟着分类/搜索/状态一起变（LibraryPage 负责显示，面板不碰页头）
+        self.counts_changed.emit(self._shown, self._total)
+
         # 可见行封面排队（等列表完成布局后再取可见范围）
         if has_rows:
             QTimer.singleShot(0, self._request_visible_covers)
+
+    def _facet_query(self) -> dict[str, object]:
+        """侧栏当前选中 → documents.list 的分类参数（侧栏隐藏时不过滤）。"""
+        if self._sidebar is None or self._sidebar.isHidden():
+            return {}
+        return self._sidebar.query_args()
 
     @staticmethod
     def _meta_text(doc: Document) -> str:
@@ -1386,6 +1974,21 @@ class LibraryPanel(QWidget):
         if self._info is not None:
             self._info.refresh_cover(doc_id)
 
+    def refresh_taxonomy(self) -> None:
+        """强制重算侧栏（Zotero 重新同步后调用：集合/标签变了但篇数没变）。"""
+        self._refresh_facets(force=True)
+        self._refresh_rows()
+
+    def counts(self) -> tuple[int, int]:
+        """(当前显示篇数, 总篇数)：页头计数据此同步。"""
+        return self._shown, self._total
+
+    def has_facets(self) -> bool:
+        """是否有集合/标签数据：没有就把侧栏整条藏掉，不摆一个空壳。"""
+        if not self._facets:
+            return False
+        return bool(self._facets.get("tree") or self._facets.get("tags"))
+
     def selected_doc_ids(self) -> list[int]:
         """当前选中的文档 id（可多选）。"""
         ids: list[int] = []
@@ -1419,6 +2022,10 @@ class LibraryPanel(QWidget):
 
     def _on_filter_changed(self, _value: object) -> None:
         self.refresh()
+
+    def _on_facet_changed(self, _selection: object) -> None:
+        """切分类：只重建列表行，侧栏保持原样（滚动位置与展开状态都不动）。"""
+        self._refresh_rows()
 
     def _on_selection_changed(self) -> None:
         count = len(self.selected_doc_ids())

@@ -1,14 +1,20 @@
 """
 主窗口 — "Gilded Ink / Vellum" 双主题布局
 
-┌──────────────────────────────────────────────────────────┐
-│ ☰  FormTransPDF  [−] 适应 [+] ... 下载译文  [─][□][✕]   │ ← 标题栏
-├────────┬─────────────────────────────────────────────────┤
-│ 可收起 │  [文档标签页 ...]          [原文] [译文]          │
-│ 侧边栏 │  ┌──────────────────────────────────────────┐   │
-│ 280px  │  │           PDFViewer（多标签页）            │   │
-│        │  └──────────────────────────────────────────┘   │
-└────────┴─────────────────────────────────────────────────┘
+┌──────────────────────────────────────────────────────────────────┐
+│ ☰ FormTransPDF  适应 [+] [-] [⟲] [缩略图] │ [BabelDoc 翻译│粗糙翻译] [─][□][✕] │ ← 标题栏
+├────────┬─────────────────────────────────────────────────────────┤
+│ 可收起 │  [文档标签页 ...]   12 / 48   下载译文  [原文│译文]      │ ← 标签行
+│ 侧边栏 │  ┌──────────────────────────────────────────────────┐   │
+│ 280px  │  │           PDFViewer（多标签页）                    │   │
+│        │  └──────────────────────────────────────────────────┘   │
+├────────┴─────────────────────────────────────────────────────────┤
+│ 状态文字 ...                       [即时翻译] [划词开关] │ [任务中心] │ ← 状态栏
+└──────────────────────────────────────────────────────────────────┘
+
+分工：顶栏只放页面级动作（视图/缩放/翻译模式）；即时翻译与划词开关属于
+阅读辅助，落在底部信息栏；译文下载与原文/译文切换属于"当前文档"，
+落在标签行且与文档绑定。
 """
 
 from __future__ import annotations
@@ -24,13 +30,27 @@ except ImportError:  # conda 安装的 PySide6 把 shiboken6 作为顶层包
     import shiboken6
 from PySide6.QtCore import (
     QEvent,
+    QPointF,
+    QRectF,
+    QSize,
     QThread,
     QTimer,
     Qt,
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import (
+    QColor,
+    QDragEnterEvent,
+    QDropEvent,
+    QFont,
+    QFontMetrics,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPen,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QApplication,
     QStackedWidget,
@@ -41,6 +61,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -60,7 +81,11 @@ from src.core.translation.records import (
     save_rough_sidecar,
 )
 from src.ui.base.components import Divider, ToolbarButton
+from src.ui.base.icon_factory import svg_pixmap
 from src.ui.base.theme import (
+    HAIRLINE,
+    ICON_SM,
+    RADIUS_SM,
     SPACE_LG,
     SPACE_MD,
     SPACE_SM,
@@ -68,8 +93,11 @@ from src.ui.base.theme import (
     STATUSBAR_HEIGHT,
     TOOLBAR_HEIGHT,
     TYPE_MICRO,
+    WEIGHT_MEDIUM,
     ThemePalette,
+    create_body_font,
     create_mono_font,
+    hairline,
     theme_manager,
 )
 from src.ui.dialogs.quick_translate import QuickTranslateDialog
@@ -114,6 +142,305 @@ class _UpdateCheckThread(QThread):
 
 
 
+
+
+# ═══════════════════════════════════════════════════════════════
+# 一体分段开关（阅读器顶栏 / 标签行专用，仅本文件使用）
+# ═══════════════════════════════════════════════════════════════
+
+class _SegmentSpec:
+    """分段控件的一段：键 + 图标 + 文案（文案为空时只画图标）。"""
+
+    __slots__ = ("key", "icon", "label")
+
+    def __init__(self, key: str, icon: str = "", label: str = "") -> None:
+        self.key = key
+        self.icon = icon
+        self.label = label
+
+
+class _SegmentHandle:
+    """单个分段的「按钮把手」——旧调用点按按钮语义读可用态。
+
+    转发布局期外部脚本（_probe/smoke_ui.py）的 btn.isEnabled() 语义，
+    不引入第二套公开 API。
+    """
+
+    def __init__(self, switch: "_SegmentedSwitch", key: str) -> None:
+        self._switch = switch
+        self._key = key
+
+    def isEnabled(self) -> bool:  # noqa: N802 - 对齐 Qt 命名
+        return self._switch.is_segment_enabled(self._key)
+
+    def setEnabled(self, enabled: bool) -> None:  # noqa: N802 - 对齐 Qt 命名
+        self._switch.set_segment_enabled(self._key, bool(enabled))
+
+
+class _SegmentedSwitch(QWidget):
+    """一体分段开关：两段等宽、共用一条外框、中间没有分隔线。
+
+    为什么自绘（与组件库 `_TabItem` 同一理由）：QSS 无法表达「两段共用外框、
+    段间距为 0、只有选中段抬起」——分成两个 QToolButton 必然出现两道边框和一
+    道缝，看起来仍是两个独立按钮。
+
+    两个变体：
+
+    - `VIEW`（原文 / 译文）：外层 surface_sunken + 1px hairline + RADIUS_SM；
+      选中段 surface + 顶部 1px 内亮边（rgba 提亮，不是投影），未选中段沉底
+      （与容器同色）——形态上是「一个开关的两档」。
+    - `MODE`（BabelDoc 翻译 / 粗糙翻译）：同一容器形态，但选中段用 accent
+      实心 + 反色文字，即「金色主行动语义只给当前选中项」。
+
+    `clicked(str)` 只发段键，业务语义（执行任务 / 切换视图）由 MainWindow 决定。
+    """
+
+    clicked = Signal(str)
+
+    VIEW = "view"
+    MODE = "mode"
+
+    _PAD_X = SPACE_SM      # 段内横向内距
+    _GAP = SPACE_XS + 2    # 图标与文字间距
+
+    def __init__(
+        self,
+        segments: list[_SegmentSpec],
+        variant: str = VIEW,
+        height: int = 26,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self.setObjectName("dsSegmentSwitch")
+        self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, False)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)   # 无焦点矩形
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setFixedHeight(height)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+        self._segments = list(segments)
+        self._variant = variant if variant in (self.VIEW, self.MODE) else self.VIEW
+        self._mode = self._segments[0].key if self._segments else ""
+        self._enabled = {seg.key: True for seg in self._segments}
+        self._tips: dict[str, str] = {}
+        self._hover = ""
+        self._pressed = ""
+        self._font = create_body_font(TYPE_MICRO, WEIGHT_MEDIUM)
+
+    # ── 公开 API（仅本文件调用）──────────────────────────────
+
+    def mode(self) -> str:
+        return self._mode
+
+    def set_mode(self, key: str) -> None:
+        """只改显示态，不发 clicked —— 状态同步用，绝不触发业务。"""
+        if key in self._enabled and key != self._mode:
+            self._mode = key
+            self.update()
+
+    def is_segment_enabled(self, key: str) -> bool:
+        return bool(self._enabled.get(key, False))
+
+    def set_segment_enabled(self, key: str, enabled: bool) -> None:
+        if key in self._enabled and self._enabled[key] != bool(enabled):
+            self._enabled[key] = bool(enabled)
+            self.update()
+
+    def set_segment_tooltip(self, key: str, text: str) -> None:
+        self._tips[key] = text
+        if self._hover == key:
+            self.setToolTip(text)
+
+    def refresh_theme(self) -> None:
+        self.update()
+
+    # ── 几何 ────────────────────────────────────────────────
+
+    def _segment_width(self) -> int:
+        fm = QFontMetrics(self._font)
+        widest = 0
+        for seg in self._segments:
+            width = self._PAD_X * 2
+            if seg.icon:
+                width += ICON_SM
+            if seg.label:
+                width += (self._GAP if seg.icon else 0) + fm.horizontalAdvance(seg.label)
+            widest = max(widest, width)
+        return widest
+
+    def sizeHint(self) -> QSize:  # noqa: N802 - Qt 命名
+        count = max(1, len(self._segments))
+        return QSize(self._segment_width() * count + HAIRLINE * 2, self.height())
+
+    def minimumSizeHint(self) -> QSize:  # noqa: N802 - Qt 命名
+        """窄窗口下允许压缩（文案改用省略号），但不低于"图标 + 内距"。"""
+        count = max(1, len(self._segments))
+        return QSize((ICON_SM + SPACE_XS * 2) * count + HAIRLINE * 2, self.height())
+
+    def _segment_rect(self, index: int) -> QRectF:
+        count = max(1, len(self._segments))
+        width = self.width() / count
+        return QRectF(index * width, 0.0, width, float(self.height()))
+
+    def _key_at(self, x: float) -> str:
+        if not self._segments:
+            return ""
+        count = len(self._segments)
+        slot = max(1.0, self.width() / count)
+        index = int(max(0.0, min(x, self.width() - 1)) // slot)
+        return self._segments[min(index, count - 1)].key
+
+    def _sync_tooltip(self) -> None:
+        self.setToolTip(self._tips.get(self._hover, "") if self._hover else "")
+
+    # ── 事件 ────────────────────────────────────────────────
+
+    def leaveEvent(self, event) -> None:
+        self._hover = ""
+        self._pressed = ""
+        self._sync_tooltip()
+        self.update()
+        super().leaveEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        key = self._key_at(event.position().x())
+        if key != self._hover:
+            self._hover = key
+            self._sync_tooltip()
+            self.update()
+        super().mouseMoveEvent(event)
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._pressed = self._key_at(event.position().x())
+            self.update()
+            return
+        super().mousePressEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            pressed, self._pressed = self._pressed, ""
+            key = self._key_at(event.position().x())
+            self.update()
+            # 分段是开关不是按钮组：只认同一段内按下并抬起、且该段可用
+            if key and key == pressed and self.is_segment_enabled(key):
+                self.clicked.emit(key)
+            return
+        super().mouseReleaseEvent(event)
+
+    # ── 绘制 ────────────────────────────────────────────────
+
+    def paintEvent(self, event) -> None:
+        tp = theme_manager.palette
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing)
+
+        outer_rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        radius = float(RADIUS_SM)
+        outer = QPainterPath()
+        outer.addRoundedRect(outer_rect, radius, radius)
+
+        # 1) 容器底：下沉井底（两段共用同一块底 → 一体感的来源）
+        painter.fillPath(outer, tp.surface_sunken)
+
+        # 2) 段内填色：裁到容器圆角内，段间距为 0、段间无分隔线
+        painter.save()
+        painter.setClipPath(outer)
+        for index, seg in enumerate(self._segments):
+            rect = self._segment_rect(index)
+            selected = seg.key == self._mode
+            enabled = self.is_segment_enabled(seg.key)
+            hovered = enabled and self._hover == seg.key
+            pressed = enabled and self._pressed == seg.key
+            if selected:
+                if self._variant == self.MODE:
+                    fill = (
+                        tp.accent_press if pressed
+                        else (tp.accent_hover if hovered else tp.accent)
+                    )
+                else:
+                    fill = tp.surface
+                painter.fillRect(rect, fill)
+                if self._variant == self.VIEW:
+                    self._paint_top_sheen(painter, rect)
+            elif hovered:
+                painter.fillRect(rect, tp.surface_hover)
+        painter.restore()
+
+        # 3) 外框最后描：一条连续的 1px 线框住两段（不被选中段填色盖断）
+        painter.setPen(QPen(hairline(tp), HAIRLINE))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawPath(outer)
+
+        # 4) 图标与文字：最后画，保证不被描边压住
+        for index, seg in enumerate(self._segments):
+            self._paint_segment_content(
+                painter,
+                seg,
+                self._segment_rect(index),
+                seg.key == self._mode,
+                self.is_segment_enabled(seg.key),
+                tp,
+            )
+        painter.end()
+
+    def _paint_top_sheen(self, painter: QPainter, rect: QRectF) -> None:
+        """选中段顶部 1px 内亮边：rgba 提亮造「抬起」，不用投影（卡片无投影）。"""
+        light = (
+            QColor(255, 255, 255, 34)
+            if theme_manager.is_dark
+            else QColor(255, 255, 255, 235)
+        )
+        painter.fillRect(
+            QRectF(rect.left() + HAIRLINE, 1.0, rect.width() - HAIRLINE * 2, float(HAIRLINE)),
+            light,
+        )
+
+    def _paint_segment_content(
+        self,
+        painter: QPainter,
+        seg: _SegmentSpec,
+        rect: QRectF,
+        selected: bool,
+        enabled: bool,
+        tp: ThemePalette,
+    ) -> None:
+        if not enabled:
+            color = tp.text_disabled
+        elif self._variant == self.MODE and selected:
+            color = tp.text_inverse
+        elif selected or self._hover == seg.key:
+            color = tp.text_primary
+        else:
+            color = tp.text_secondary
+
+        fm = QFontMetrics(self._font)
+        painter.setFont(self._font)
+        icon_w = ICON_SM if seg.icon else 0
+        gap = self._GAP if (seg.icon and seg.label) else 0
+        # 窗口压窄时按可用宽度省略文案（宁可出省略号，也不让文字画出段外）
+        available = int(rect.width() - self._PAD_X * 2 - icon_w - gap)
+        label = seg.label
+        if label and available > 0:
+            label = fm.elidedText(label, Qt.TextElideMode.ElideRight, available)
+        elif label:
+            label = ""
+        text_w = fm.horizontalAdvance(label) if label else 0
+        x = rect.center().x() - (icon_w + gap + text_w) / 2.0
+
+        if seg.icon:
+            painter.drawPixmap(
+                int(round(x)),
+                int(round(rect.center().y() - ICON_SM / 2.0)),
+                svg_pixmap(seg.icon, color, ICON_SM),
+            )
+            x += icon_w + gap
+        if label:
+            painter.setPen(QPen(color))
+            baseline = rect.center().y() + (fm.ascent() - fm.descent()) / 2.0
+            painter.drawText(QPointF(x, baseline), label)
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -405,8 +732,9 @@ class MainWindow(
         self._task_panel.hide()
         self._tasks_visible = False
 
-        # ── 底部状态条：状态文字 + 翻译进度（原来挤在侧栏里）──
-        root.addWidget(self._build_status_bar())
+        # ── 底部信息栏：状态文字 + 翻译进度 + 阅读辅助（即时翻译/划词开关）──
+        self._status_bar_widget = self._build_status_bar()
+        root.addWidget(self._status_bar_widget)
 
         # 任务中心快捷键（抽屉式：随时唤起，不打断阅读）
         QShortcut(QKeySequence("Ctrl+J"), self, activated=self._toggle_tasks)
@@ -479,10 +807,13 @@ class MainWindow(
     # ── 顶栏 ─────────────────────────────────────────────────
 
     def _build_toolbar(self) -> QWidget:
-        """标题栏（全宽第一笔）：品牌签章 + 当前页工具 + 窗口控制。
+        """标题栏（全宽第一笔）：品牌签章 + 当前页工具 + 翻译模式 + 窗口控制。
 
         按钮一律走 ToolbarButton（§6.6）：透明底、hover 浅底、checked 用
         accent_muted；金只留给品牌字标与每页唯一主行动，不再给每个按钮画金边。
+
+        主行动位是一个「翻译模式选择」分段容器（BabelDoc 翻译 / 粗糙翻译）：
+        金实心只给当前选中项 —— 同屏只有一处金，不再有两个金按钮抢焦点。
         """
         bar = TitleBar(self)  # 标题栏：支持拖拽移动 / 双击最大化还原
         bar.setObjectName("dsTitleBar")
@@ -539,25 +870,12 @@ class MainWindow(
             self._zoom_btns.append(btn)
             layout.addWidget(btn)
 
-        # 阅读工具组（仅阅读器页显示）
+        # 缩略图导航（仅阅读器页显示）。
+        # 即时翻译窗口与划词开关不在这里 —— 它们是阅读辅助而非页面动作，
+        # 已下放到窗口底部信息栏（见 _build_status_bar），顶栏因此减重。
         self._minimap_btn = self._tool_button("thumbnail", "缩略图导航")
         self._minimap_btn.clicked.connect(lambda: self._minimap and self._minimap.toggle())
         layout.addWidget(self._minimap_btn)
-
-        self._translate_quick_btn = self._tool_button(
-            "quick-translate", "即时翻译选中文本"
-        )
-        self._translate_quick_btn.clicked.connect(self._open_quick_translate)
-        layout.addWidget(self._translate_quick_btn)
-
-        # 划词自动弹出即时翻译开关（Switch 组件；关闭后划词仅高亮不弹窗）
-        self._auto_translate_switch = Switch()
-        self._auto_translate_switch.setToolTip(
-            "划词时自动弹出即时翻译（开）" if self._auto_popup_quick else "划词时自动弹出即时翻译（关）"
-        )
-        self._auto_translate_switch.setChecked(self._auto_popup_quick)
-        self._auto_translate_switch.toggled.connect(self._on_auto_translate_toggled)
-        layout.addWidget(self._auto_translate_switch)
 
         # 分组细线：阅读工具与全局动作之间唯一的分层手段
         layout.addWidget(Divider("vertical"))
@@ -573,21 +891,34 @@ class MainWindow(
         self._open_btn = self._tool_button("file", "打开 PDF")
         layout.addWidget(self._open_btn)
 
-        # 每页唯一主行动：翻译当前文档（实心强调底）
-        self._translate_toolbar_btn = self._tool_button(
-            "generate", "翻译这篇", text="翻译", role="primary"
-        )
-        self._translate_toolbar_btn.setEnabled(False)
-        layout.addWidget(self._translate_toolbar_btn)
-
         self._settings_btn = self._tool_button("settings", "设置")
         layout.addWidget(self._settings_btn)
 
-        # 次级动作：下载译文（图标 + 文字，非主行动）
-        self._download_btn = self._tool_button("download", "将翻译结果另存", text="下载译文")
-        self._download_btn.setEnabled(False)
-        self._download_btn.clicked.connect(self._on_download)
-        layout.addWidget(self._download_btn)
+        # ── 每页唯一主行动位：翻译模式选择（BabelDoc 翻译 / 粗糙翻译）──
+        # 原来「翻译」是顶栏实心主行动、「粗糙翻译」是标签行的视图开关，两个
+        # 都叫翻译，看起来像两套翻译在打架。现在合成一个二选一的模式容器：
+        # 点 BabelDoc 翻译 = 发起整篇翻译（执行任务），点粗糙翻译 = 切到粗译
+        # 视图（切换视图）；金色主行动语义只给当前选中项，不再有两个金按钮。
+        self._translate_mode_switch = _SegmentedSwitch(
+            [
+                _SegmentSpec("babel", "generate", "BabelDoc 翻译"),
+                _SegmentSpec("rough", "rough", "粗糙翻译"),
+            ],
+            variant=_SegmentedSwitch.MODE,
+            height=28,
+        )
+        self._translate_mode_switch.set_segment_tooltip(
+            "babel", "翻译整篇文档（BabelDoc 排版）"
+        )
+        self._translate_mode_switch.set_segment_tooltip(
+            "rough", "切到粗糙翻译视图；首次点击开始翻译"
+        )
+        self._translate_mode_switch.set_segment_enabled("babel", False)
+        self._translate_mode_switch.set_segment_enabled("rough", False)
+        self._translate_mode_switch.clicked.connect(self._on_translate_mode_clicked)
+        layout.addWidget(self._translate_mode_switch)
+        # 兼容旧引用（外部脚本按「翻译按钮可用态」读取）：转发到 babel 分段
+        self._translate_toolbar_btn = _SegmentHandle(self._translate_mode_switch, "babel")
 
         # 窗口控制按钮（最小化 / 最大化·还原 / 关闭）
         layout.addWidget(self._build_window_controls())
@@ -664,21 +995,13 @@ class MainWindow(
         self._tool_buttons.append(btn)
         return btn
 
-    def _view_toggle(
-        self, icon_name: str, text: str, tooltip: str, slot=None
-    ) -> ToolbarButton:
-        """标签行的视图切换按钮（原文/译文/粗糙翻译）：checked 态 accent_muted。"""
-        btn = ToolbarButton(icon_name, text, tooltip=tooltip, checkable=True)
-        btn.setFixedHeight(26)
-        if slot is not None:
-            btn.clicked.connect(slot)
-        self._tool_buttons.append(btn)
-        return btn
-
     def _apply_toolbar_styles(self) -> None:
         """刷新标题栏：底色/分隔线由全局 QSS（objectName）负责，这里只同步图标。"""
         for btn in getattr(self, "_tool_buttons", []):
             btn.refresh_theme()
+        switch = getattr(self, "_translate_mode_switch", None)
+        if switch is not None:
+            switch.refresh_theme()
         if hasattr(self, "_win_controls"):
             self._win_controls.refresh_theme()
 
@@ -713,24 +1036,32 @@ class MainWindow(
         self._page_label.setFixedWidth(60)
         layout.addWidget(self._page_label)
 
-        # 原文 / 译文切换（作用于当前文档标签页，各标签独立记忆）
-        self._view_source_btn = self._view_toggle(
-            "document", "原文", "查看原始文档", self._on_view_source
-        )
-        self._view_result_btn = self._view_toggle(
-            "translate", "译文", "查看翻译结果", self._on_view_result
-        )
-        layout.addWidget(self._view_source_btn)
-        layout.addWidget(self._view_result_btn)
+        # 下载译文：放在原文/译文开关左侧；没有译文的文档里它根本不该出现，
+        # 所以可见性与可用性都绑在「这篇有没有译文」上（setVisible 隐藏不留空位）。
+        self._download_btn = self._tool_button("download", "将翻译结果另存", text="下载译文")
+        self._download_btn.setFixedHeight(26)
+        self._download_btn.setEnabled(False)
+        self._download_btn.setVisible(False)
+        self._download_btn.clicked.connect(self._on_download)
+        layout.addWidget(self._download_btn)
 
-        # 粗糙翻译：单按钮三态（原文 → 开始/复用 → 译文；再点回原文）
-        self._rough_btn = self._view_toggle(
-            "rough", "粗糙翻译", "粗糙翻译：点击切换到译文；再点切回原文"
+        # 原文 / 译文：一体分段开关（作用域是当前文档标签页，各标签独立记忆）。
+        # 两段等宽、共用一个下沉容器、中间没有分隔线 —— 形态上是「一个开关的
+        # 两档」，而不是两个各自带边框、各自高亮的按钮。
+        self._view_switch = _SegmentedSwitch(
+            [
+                _SegmentSpec("source", "document", "原文"),
+                _SegmentSpec("result", "translate", "译文"),
+            ],
+            variant=_SegmentedSwitch.VIEW,
+            height=26,
         )
-        self._rough_btn.setEnabled(False)
-        self._rough_btn.toggled.connect(self._on_rough_toggled)
-        layout.addWidget(self._rough_btn)
+        self._view_switch.set_segment_tooltip("source", "查看原始文档")
+        self._view_switch.set_segment_tooltip("result", "查看翻译结果")
+        self._view_switch.clicked.connect(self._on_view_mode_clicked)
+        layout.addWidget(self._view_switch)
 
+        # 粗糙翻译已并入顶栏「翻译模式选择」，标签行不再放第二个翻译入口。
         self._sync_view_toggle_ui()
         return row
 
@@ -741,6 +1072,13 @@ class MainWindow(
 
     def _on_view_result(self) -> None:
         self._set_active_view("result")
+
+    def _on_view_mode_clicked(self, key: str) -> None:
+        """分段开关的点击入口：只把段键翻译成既有的两个公开方法。"""
+        if key == "result":
+            self._on_view_result()
+        else:
+            self._on_view_source()
 
     def _set_active_view(self, view: str) -> None:
         """设置当前文档标签页的视图（原文/译文）并加载。"""
@@ -788,25 +1126,32 @@ class MainWindow(
         self._sync_rough_ui()
 
     def _sync_view_toggle_ui(self) -> None:
-        """刷新原文/译文按钮的可用性与选中态。"""
+        """刷新原文/译文分段开关的可用性与选中态。"""
         tab = self._active_doc_tab()
         has_source = bool(tab and tab.has_source and tab.source_pdf and tab.source_pdf.exists())
         result = self._result_target(tab) if tab else None
         has_result = bool(result and result.exists())
-        self._view_source_btn.setEnabled(has_source)
-        self._view_result_btn.setEnabled(has_result)
-        view = tab.view if tab else "source"
-        self._view_source_btn.setChecked(view == "source")
-        self._view_result_btn.setChecked(view == "result")
-        # 关键：选中态变化后必须立即重刷样式，否则按钮视觉不随状态更新（无保持态）
+        switch = getattr(self, "_view_switch", None)
+        if switch is not None:
+            switch.set_segment_enabled("source", has_source)
+            switch.set_segment_enabled("result", has_result)
+            view = tab.view if tab else "source"
+            switch.set_mode("result" if view == "result" else "source")
+        # 关键：选中态变化后必须立即重刷，否则分段视觉不随状态更新（无保持态）
         self._apply_tab_row_styles()
 
     def _sync_download_btn(self) -> None:
+        """「下载译文」的可用性与可见性都绑在「当前文档有没有译文」上。
+
+        没有译文时 setVisible(False)：标签行不留空位，也不出现灰按钮。
+        """
         tab = self._active_doc_tab()
         target = self._result_target(tab) if tab else None
         has_babel = bool(target and target.exists())
         has_rough = bool(self._viewer.has_rough_translations())
-        self._download_btn.setEnabled(has_babel or has_rough)
+        has_any = has_babel or has_rough
+        self._download_btn.setEnabled(has_any)
+        self._download_btn.setVisible(has_any)
 
     # ── 页码（阅读器次级条的只读统计）───────────────────────
 
@@ -844,13 +1189,15 @@ class MainWindow(
         label.setText(f"{current + 1} / {total}")
 
     def _apply_tab_row_styles(self) -> None:
-        """标签行样式由全局 QSS（dsTabRow / dsToolbarBtn）与组件自管，这里只同步图标。"""
+        """标签行样式由全局 QSS（dsTabRow / dsToolbarBtn）与自绘分段开关自管。"""
         if not hasattr(self, "_tab_row_widget"):
             return
-        for name in ("_view_source_btn", "_view_result_btn", "_rough_btn"):
-            btn = getattr(self, name, None)
-            if btn is not None:
-                btn.refresh_theme()
+        switch = getattr(self, "_view_switch", None)
+        if switch is not None:
+            switch.refresh_theme()
+        download = getattr(self, "_download_btn", None)
+        if download is not None:
+            download.refresh_theme()
 
     def _on_doc_tab_activated(self, index: int) -> None:
         if index == self._active_doc_index:
@@ -936,9 +1283,8 @@ class MainWindow(
     def _show_empty_state(self) -> None:
         """无打开文档：显示空状态占位。"""
         self._viewer.clear()
-        self._download_btn.setEnabled(False)
-        self._view_source_btn.setEnabled(False)
-        self._view_result_btn.setEnabled(False)
+        self._sync_download_btn()       # 无译文 → 按钮隐藏（不留空位）
+        self._sync_view_toggle_ui()     # 两段均不可用，选中段回到「原文」
         self._settings.set_pdf_loaded("", loaded=False)
         self._settings.set_status("就绪 — 请载入 PDF")
         self._sync_rough_ui()
@@ -946,15 +1292,49 @@ class MainWindow(
         self._go_library()
 
     # ═══════════════════════════════════════════════════════════
-    # 粗糙翻译（单按钮三态：原文 → 译文(开始/复用) → 原文）
+    # 翻译模式（BabelDoc 翻译 / 粗糙翻译，顶栏唯一主行动位）
+    # ═══════════════════════════════════════════════════════════
+
+    def _rough_view_active(self) -> bool:
+        """粗译视图是否正被展示或正在后台翻译（模式选择的当前段判据）。"""
+        try:
+            viewer = self._viewer
+            return bool(
+                viewer.cover_mode == COVER_TRANSLATED or viewer.rough_is_running()
+            )
+        except Exception:  # noqa: BLE001 - viewer 未就绪按「未开启」处理
+            return False
+
+    def _on_translate_mode_clicked(self, key: str) -> None:
+        """翻译模式选择的点击入口。
+
+        两段语义不同，必须分开处理 —— 绝不许把「BabelDoc 翻译」当视图切换：
+
+        - babel：发起整篇翻译（原 _on_translate）；先收起粗译视图（模式互斥），
+          已完成粗译段落保留；
+        - rough：切到粗译视图（原粗译按钮行为：首译 / 复用内存译文 / 运行中
+          再点即停止）。
+        """
+        if key == "babel":
+            if self._rough_view_active():
+                self._on_rough_toggled(False)   # 收起粗译视图（内部会同步模式态）
+            else:
+                self._sync_rough_ui()           # 让选中段落回 babel
+            self._on_translate()
+            return
+        if key == "rough":
+            self._on_rough_toggled(not self._rough_view_active())
+
+    # ═══════════════════════════════════════════════════════════
+    # 粗糙翻译（两态：原文视图 ⇄ 粗译视图；首点开始翻译）
     # ═══════════════════════════════════════════════════════════
 
     def _on_rough_toggled(self, checked: bool) -> None:
-        """粗糙翻译按钮切换。
+        """粗糙翻译视图开关（由顶栏「粗糙翻译」模式段驱动）。
 
         - checked（切到译文）：首次点击 → 启动翻译；已有内存译文 → 直接复用呈现（不重译）；
         - unchecked（切回原文）：若后台仍在翻译则**真正停止**（已完成段保留，
-          再次点击可续译）；仅切视图不停译的操作不存在 —— 运行中按钮即「停止」。
+          再次点击可续译）；仅切视图不停译的操作不存在 —— 运行中再点即「停止」。
         """
         tab = self._active_doc_tab()
 
@@ -972,7 +1352,7 @@ class MainWindow(
 
         if not tab or not (tab.has_source and tab.source_pdf):
             self._settings.set_status("请先加载 PDF 文件", is_error=True)
-            self._rough_btn.setChecked(False)
+            self._on_rough_toggled(False)
             return
         # (b) 防护：粗糙翻译永远基于「原文」文本层 —— 若正在查看译文视图，先切回原文。
         # 注意：dual 输出模式下该切换会把查看器从单栏重建为双栏（_apply_doc_view
@@ -984,7 +1364,7 @@ class MainWindow(
 
         if not viewer.text_layer_done:
             self._settings.set_status("文本层提取中，请稍候再点「粗糙翻译」…")
-            self._rough_btn.setChecked(False)
+            self._on_rough_toggled(False)
             return
 
         if viewer.rough_is_running():
@@ -1007,7 +1387,7 @@ class MainWindow(
                 self._settings.set_status(
                     "没有可翻译的文本层（文档可能为扫描件）", is_error=True
                 )
-                self._rough_btn.setChecked(False)
+                self._on_rough_toggled(False)
         self._sync_rough_ui()
 
     def _rebuild_viewer(self, kind: str | None = None) -> None:
@@ -1196,7 +1576,12 @@ class MainWindow(
             self._settings.set_status("文本层就绪")
 
     def _sync_rough_ui(self) -> None:
-        """按 viewer 当前状态同步粗糙翻译按钮（标签行）。"""
+        """按 viewer 当前状态同步「翻译模式选择」的选中段与可用态。
+
+        选中段即当前模式：粗译视图在展示或在跑 → rough；否则回到 babel。
+        运行中不换文案（模式名必须稳定，否则一段叫模式一段叫动作会很乱），
+        只用 tooltip 说明「再点即停止」。
+        """
         try:
             viewer = self._viewer
             has_doc = self._current_pdf is not None or viewer.document is not None
@@ -1204,22 +1589,20 @@ class MainWindow(
             translated = viewer.cover_mode == COVER_TRANSLATED
             running = viewer.rough_is_running()
 
-            self._rough_btn.setEnabled(has_doc and has_layer)
-            if self._rough_btn.isChecked() != translated:
-                self._rough_btn.blockSignals(True)
-                self._rough_btn.setChecked(translated)
-                self._rough_btn.blockSignals(False)
-            # 运行中按钮即「停止」：文案与提示随状态切换
-            if running:
-                self._rough_btn.setText("停止粗译")
-                self._rough_btn.setToolTip(
-                    "正在后台翻译 — 点击停止（已完成段保留，可续译）"
-                )
-            else:
-                self._rough_btn.setText("粗译译文" if translated else "粗译原文")
-                self._rough_btn.setToolTip(
-                    "粗糙翻译：点击切换到译文；再点切回原文"
-                )
+            switch = getattr(self, "_translate_mode_switch", None)
+            if switch is not None:
+                switch.set_segment_enabled("rough", has_doc and has_layer)
+                switch.set_mode("rough" if (translated or running) else "babel")
+                if running:
+                    switch.set_segment_tooltip(
+                        "rough", "正在后台翻译 — 点击停止（已完成段保留，可续译）"
+                    )
+                elif translated:
+                    switch.set_segment_tooltip("rough", "再点一次切回原文视图")
+                else:
+                    switch.set_segment_tooltip(
+                        "rough", "切到粗糙翻译视图；首次点击开始翻译"
+                    )
             # 翻译不在后台进行时收起进度条（切标签/取消/完成后均会走到这里）
             if not running:
                 self._progress.hide()
@@ -1278,7 +1661,7 @@ class MainWindow(
         self._settings.translate_btn.clicked.connect(self._on_translate)
         # 工具栏主操作
         self._open_btn.clicked.connect(self._on_select_file)
-        self._translate_toolbar_btn.clicked.connect(self._on_translate)
+        # 翻译模式选择的 clicked 在 _build_toolbar 内就地接线（与标签行分段开关一致）
         self._settings_btn.clicked.connect(self._open_settings_dialog)
         # 书架页：多选批量翻译
         try:
@@ -1360,11 +1743,11 @@ class MainWindow(
         for attr in (
             "_zoom_label",
             "_minimap_btn",
+            "_translate_mode_switch",   # 翻译模式：阅读器页才出现
+            "_open_btn",     # 书架页的导入入口在页头，顶栏不再重复
+            # 底部信息栏里的阅读辅助（按页显隐，与顶栏同一套上下文规则）
             "_translate_quick_btn",
             "_auto_translate_switch",
-            "_download_btn",
-            "_translate_toolbar_btn",
-            "_open_btn",     # 书架页的导入入口在页头，顶栏不再重复
         ):
             widget = getattr(self, attr, None)
             if widget is not None:
@@ -1373,7 +1756,12 @@ class MainWindow(
             btn.setVisible(reader)
 
     def _refresh_library_caption(self) -> None:
-        """页头计数：总篇数 · 已译篇数。"""
+        """页头计数的**基准态**：总篇数 · 已译篇数。
+
+        筛选态（当前/总数）由 LibraryPage 自己叠加：它把这里的文案存成基准，
+        再把侧栏 counts_changed 给的「当前 / 总数」叠上去。所以这里只报事实，
+        不要掺筛选数字 —— 否则清掉筛选后会把旧的筛选数当成基准留在页头上。
+        """
         page = getattr(self, "_library_page", None)
         if page is None:
             return
@@ -1476,7 +1864,12 @@ class MainWindow(
             self._go_reader()
 
     def _build_status_bar(self) -> QWidget:
-        """底部状态条：1px 细线 + TYPE_META 状态文字 + 进度（高 26，§6.3）。"""
+        """底部信息栏：1px 细线 + TYPE_META 状态文字 + 进度 + 阅读辅助（高 26，§6.3）。
+
+        即时翻译窗口与划词自动弹出开关从顶栏下放到这里：它们是阅读时的辅助
+        工具，不是页面级动作。栏高不变、图标一律 16px、与状态文字同一视觉中线，
+        不额外占一行（老大要求：底部栏要克制）。
+        """
         bar = QWidget()
         bar.setFixedHeight(STATUSBAR_HEIGHT)
 
@@ -1503,10 +1896,31 @@ class MainWindow(
         self._progress.setVisible(False)
         row.addWidget(self._progress)
 
+        # 即时翻译窗口：图标按钮（16px 图标 + 4px 内距 = 24px 高，居中落在 26px 栏内）
+        self._translate_quick_btn = self._tool_button(
+            "quick-translate", "即时翻译选中文本"
+        )
+        self._translate_quick_btn.setFixedHeight(STATUSBAR_HEIGHT - 2)
+        self._translate_quick_btn.clicked.connect(self._open_quick_translate)
+        row.addWidget(self._translate_quick_btn, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # 划词自动弹出即时翻译开关（关闭后划词仅高亮不弹窗）
+        self._auto_translate_switch = Switch()
+        self._auto_translate_switch.setToolTip(
+            "划词时自动弹出即时翻译（开）" if self._auto_popup_quick else "划词时自动弹出即时翻译（关）"
+        )
+        self._auto_translate_switch.setChecked(self._auto_popup_quick)
+        self._auto_translate_switch.toggled.connect(self._on_auto_translate_toggled)
+        row.addWidget(self._auto_translate_switch, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        # 细线分隔阅读辅助与任务中心（与顶栏同一种分层手段）
+        row.addWidget(Divider("vertical"))
+
         # 任务中心入口：图标按钮，不占位（面板才是内容）
         self._tasks_btn = self._tool_button("task", "任务中心（Ctrl+J）")
+        self._tasks_btn.setFixedHeight(STATUSBAR_HEIGHT - 2)
         self._tasks_btn.clicked.connect(self._toggle_tasks)
-        row.addWidget(self._tasks_btn)
+        row.addWidget(self._tasks_btn, 0, Qt.AlignmentFlag.AlignVCenter)
 
         outer.addWidget(inner, 1)
         return bar
@@ -1592,6 +2006,21 @@ class MainWindow(
         except Exception:  # noqa: BLE001
             logger.debug("结算任务记录失败", exc_info=True)
         self._refresh_tasks()
+
+    def _sync_zotero_taxonomy(self) -> None:
+        """把 Zotero 的集合树与标签同步进库（幂等；Zotero 不可读时静默跳过）。"""
+        try:
+            report = self._library.taxonomy.sync_from_zotero()
+        except Exception:  # noqa: BLE001 - 同步失败不该影响启动
+            logger.debug("同步 Zotero 集合/标签失败", exc_info=True)
+            return
+        if report.get("collections") or report.get("tags"):
+            logger.info(
+                "Zotero 导航同步：集合 %d、条目归属 %d、标签 %d",
+                report["collections"],
+                report.get("links", 0),
+                report.get("tags", 0),
+            )
 
     def _maintain_tasks(self) -> None:
         """启动整理：上次退出时还在跑的任务标记中断，30 天前的历史清掉。"""
@@ -1682,8 +2111,9 @@ class MainWindow(
         return "空闲"
 
     def _sync_translate_btn(self) -> None:
-        """工具栏「翻译」按钮可用态：有源文件可译，且不在翻译中。"""
-        if not hasattr(self, "_translate_toolbar_btn"):
+        """「BabelDoc 翻译」分段可用态：有源文件可译，且不在翻译中。"""
+        switch = getattr(self, "_translate_mode_switch", None)
+        if switch is None:
             return
         tab = self._active_doc_tab()
         can = (
@@ -1692,7 +2122,7 @@ class MainWindow(
             and getattr(tab, "has_source", True)
             and not getattr(self, "_translating_active", False)
         )
-        self._translate_toolbar_btn.setEnabled(can)
+        switch.set_segment_enabled("babel", can)
 
     def _on_theme_requested(self, mode: str) -> None:
         """设置窗口切主题：走应用级 set_theme（会写回配置）。"""
@@ -1951,6 +2381,9 @@ class MainWindow(
             if enriched:
                 logger.info("补全书目信息：%d 篇", enriched)
 
+            # Zotero 集合/标签：书架左侧导航的数据源（Zotero 里改过集合后这里跟着变）
+            self._sync_zotero_taxonomy()
+
             if (report is not None and report.imported) or relinked or enriched:
                 self._history.refresh()
         except Exception:
@@ -2000,7 +2433,7 @@ class MainWindow(
             QMessageBox.critical(self, "PDF 加载失败", str(exc))
             return
 
-        self._download_btn.setEnabled(False)
+        self._sync_download_btn()   # 新文档没有译文 → 下载按钮不出现
         self._history.refresh()  # 新文档立即出现在书架
         self._refresh_library_caption()
         self._go_reader()
