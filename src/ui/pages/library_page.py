@@ -22,7 +22,6 @@ from src.ui.base.components import (
     refresh_theme_tree,
 )
 from src.ui.base.theme import (
-    HAIRLINE,
     SPACE_MD,
     TOOLBAR_HEIGHT,
     TYPE_META,
@@ -31,7 +30,7 @@ from src.ui.base.theme import (
     WEIGHT_SEMIBOLD,
     create_body_font,
 )
-from src.ui.widgets.library_panel import LibraryPanel, shelf_frame
+from src.ui.widgets.library_panel import LibraryPanel, shelf_frame, shelf_sidebar_span
 
 
 def _find_library_panel(root: QWidget) -> LibraryPanel | None:
@@ -105,6 +104,8 @@ class LibraryPage(QWidget):
         self._panel = _find_library_panel(body)
         if self._panel is not None:
             self._panel.counts_changed.connect(self._on_counts)
+            # 侧栏被拖宽 / 复位：页头左缘跟着走，标题与书名仍同一条竖轴
+            self._panel.sidebar_width_changed.connect(self._on_sidebar_width_changed)
         self._sync_content_frame()
 
     # ── 页头排版 ────────────────────────────────────────────
@@ -137,15 +138,22 @@ class LibraryPage(QWidget):
         """按窗口宽重算页头内距（主体用同一个 shelf_frame，各算各的同一值）。
 
         左缘让出侧栏宽度：书架有了分类侧栏之后，页头标题与书名仍落在同一条
-        竖轴上，标题不会跑到侧栏上方去。
+        竖轴上，标题不会跑到侧栏上方去。侧栏宽优先用用户拖出来的值（分隔条 6px
+        也算进跨度），否则与主体各算各的同一套档位默认。
         """
-        inset, sidebar_w, _info_w = shelf_frame(self.width())
-        span = (sidebar_w + HAIRLINE) if self._has_sidebar() else 0
+        panel = self._panel
+        pref = panel.sidebar_width() if panel is not None else None
+        inset, sidebar_w, _info_w = shelf_frame(self.width(), pref)
+        span = shelf_sidebar_span(sidebar_w) if self._has_sidebar() else 0
         margin = inset + span
         if margin == self._band_inset:
             return
         self._band_inset = margin
         self._band_layout.setContentsMargins(margin, 0, inset, 0)
+
+    def _on_sidebar_width_changed(self, _width: int) -> None:
+        """侧栏宽度变了：只重算页头内距（不重建列表、不碰数据）。"""
+        self._sync_content_frame()
 
     def _has_sidebar(self) -> bool:
         """书架面板有集合/标签数据时才有侧栏（没有就是普通书架，页头回到内缩边）。"""

@@ -16,18 +16,25 @@
 - 状态徽标：RADIUS_SM 小圆角矩形 ＋ 6px 语义圆点 ＋ TYPE_MICRO，横向内距 6、纵向 0，
   语义 *_muted 底 ＋ 28% 同色描边；组件库 StatusBadge 仍是胶囊（其它页面在用），
   书架行内自绘，取色与它同源；
+- 「已译」口径：我们自己的 BabelDoc 结果（translations 有输出）**或**该条目本来就
+  挂着译文变体（variant_count > 0）都算已译；多个变体时徽标补「· N」（1 个是常态，
+  不补数字）；变体不并列成行，只进右侧面板的变体区 —— 一条论文一行；
 - 三栏：分类侧栏（集合树 + 标签，自绘画布）｜列表｜论文信息面板，只用 1px 竖线分隔；
   外壳框按窗口宽分档（shelf_frame），页头内缩让出侧栏宽，书名与页头标题仍同一竖轴；
 - 右侧 25%：固定宽 300 的「论文信息」面板（1px 竖线分隔、只读、不新增查询；
-  书目字段按重要性排「出处 → DOI → 摘要」，缺项整行不占位）；
+  书目字段按重要性排「出处 → DOI → 摘要」，缺项整行不占位）；条目有变体时，
+  状态徽标下方多一块变体区（每条一行、整行可点），没有变体就整块不占位；
+- 侧栏与列表之间是**可拖拽**的分隔条（视觉仍是 1px 竖线，命中区 6px、左右箭头、
+  双击复位）：宽度 180~420 记在 ConfigStore 动态键里；列表可视宽 _LIST_MIN_W 仍是
+  硬下限，挤不下时先压信息面板、再从侧栏里抠；
 - 行分隔：hairline 的 subtle 档（同 Divider(tone="subtle") 的 140 alpha），末行无；
 - 选中 accent_soft ＋ 左缘 2px accent 金条；hover surface_hover；金只做签章（§3.2 铁律 3）。
 
 封面异步加载：paint 里**只读** CoverLoader.cover()，绝不碰 IO；未命中时由面板在
 refresh 后与滚动停手时按可见行范围批量 request()，就绪后只重绘视口。
 
-公开接口与旧实现一致，主窗口无需改动：
-    refresh() / refresh_theme() / find_by_hash(...) / 三个信号
+公开接口与旧实现兼容，主窗口只需接新信号：
+    refresh() / refresh_theme() / find_by_hash(...) / sidebar_width() / 七个信号
 """
 
 from __future__ import annotations
@@ -131,18 +138,26 @@ _SHELF_WIDE_MIN_W = 1200         # 宽屏分界（232 侧栏 + 300 信息面板�
 _SHELF_MID_MIN_W = 1000          # 中屏分界（200 侧栏 + 300 信息面板）
 _SIDEBAR_W = 232                 # 侧栏宽（含内部滚动条，不含右侧 1px 竖线）
 _SIDEBAR_W_MIN = 200             # 中/窄屏把侧栏收窄
+_SIDEBAR_DRAG_MIN = 180          # 侧栏可拖到的最窄（长标题至少要能多露几个字）
+_SIDEBAR_DRAG_MAX = 420          # 侧栏可拖到的最宽（再宽就开始吃列表了）
+_SIDEBAR_PREF_KEY = "shelf_sidebar_width"  # ConfigStore 动态键（不进 core.config.DEFAULTS）
+_GRIP_W = 6                      # 侧栏可变宽分隔条：命中区 6px、视觉仍是居中的 1px 竖线
 _INFO_W_MIN = 250                # 窄屏信息面板收窄（仍放得下 120 封面 + 内距 24）
 _LIST_MIN_W = 420                # 列表「可视宽」硬下限（不含滚动条）
 _LIST_SCROLLBAR_W = 10           # 全局 QSS 的滚动条宽：算可用宽时必须扣掉
 
 
-def shelf_frame(total_width: int) -> tuple[int, int, int]:
+def shelf_frame(
+    total_width: int, sidebar_width: int | None = None
+) -> tuple[int, int, int]:
     """书架的 (内容框内缩, 侧栏宽, 论文信息面板宽)。
 
-    三档：≥1200 页边 16 / 侧栏 232 / 面板 300；1000~1199 侧栏收 200；
-    <1000（900 最小窗口）页边 8、面板收 250。剩余宽度先给列表：任何宽度下
-    列表「可视宽」都不低于 _LIST_MIN_W（900 → 423，1440 → 865，都按扣掉滚动条
-    之后算），真压不下时先压面板、再交给窗口最小宽度兜底。
+    三档决定内缩与面板宽：≥1200 页边 16 / 面板 300；1000~1199 页边 16 / 面板 300；
+    <1000（900 最小窗口）页边 8、面板收 250。侧栏宽**优先取用户拖出来的宽度**
+    （sidebar_width，180~420），没有用户值时才用档位默认（232 → 200）。
+
+    列表「可视宽」始终是硬约束：先把信息面板压到 _INFO_W_MIN，还挤不下才从侧栏
+    里抠（侧栏也有 _SIDEBAR_DRAG_MIN 兜底），最后才交给窗口最小宽度。
     """
     width = int(total_width)
     if width >= _SHELF_WIDE_MIN_W:
@@ -151,12 +166,42 @@ def shelf_frame(total_width: int) -> tuple[int, int, int]:
         inset, sidebar, info = _SHELF_INSET_WIDE, _SIDEBAR_W_MIN, _INFO_W
     else:
         inset, sidebar, info = _SHELF_INSET_NARROW, _SIDEBAR_W_MIN, _INFO_W_MIN
+    if sidebar_width:
+        sidebar = max(_SIDEBAR_DRAG_MIN, min(int(sidebar_width), _SIDEBAR_DRAG_MAX))
+    # 面板先让路：拖宽侧栏时面板可以压到 _INFO_W_MIN（不再有第二档）
     room = (
-        width - 2 * inset - sidebar - HAIRLINE - _LIST_MIN_W - _LIST_SCROLLBAR_W
+        width
+        - 2 * inset
+        - sidebar
+        - _GRIP_W
+        - HAIRLINE
+        - _LIST_MIN_W
+        - _LIST_SCROLLBAR_W
     )
     if width > 0 and room < info:
         info = max(_INFO_W_MIN, room)
+    # 面板已到下限、列表仍不够宽：才从侧栏里抠（不越过 _SIDEBAR_DRAG_MIN）
+    spare = (
+        width
+        - 2 * inset
+        - _GRIP_W
+        - HAIRLINE
+        - info
+        - _LIST_SCROLLBAR_W
+        - _LIST_MIN_W
+    )
+    if width > 0 and spare < sidebar:
+        sidebar = max(_SIDEBAR_DRAG_MIN, spare)
     return inset, sidebar, info
+
+
+def shelf_sidebar_span(sidebar_width: int) -> int:
+    """侧栏在页头排版里占的横向跨度 = 侧栏宽 ＋ 可拖拽分隔条宽。
+
+    页头标题让出这一段、与书名落在同一条竖轴上；分隔条是 6px（不是 1px），
+    所以这里必须取 _GRIP_W，否则标题会比书名偏 5px。
+    """
+    return int(sidebar_width) + _GRIP_W
 
 
 def shelf_inset(total_width: int) -> int:
@@ -200,6 +245,12 @@ _INFO_AUTHOR_LINES = 2         # 作者最多 2 行
 _INFO_CITE_LINES = 2           # 出处行（期刊 · 期刊页码）最多 2 行
 _INFO_DOI_LINES = 1            # DOI 单行：放不下就省略号，完整值进 tooltip
 _INFO_ABSTRACT_LINES = 4       # 摘要最多 4 行，超出末行省略，再长交给外层滚动
+# 变体区（一个条目下挂的译文 PDF / 附件）：每条一行。
+# 图标只从图标库取（src/resources/icons 的 document.svg），严禁字符符号 / Emoji。
+_VARIANT_ROW_H = CONTROL_HEIGHT_SM   # 26：变体行高与控件高度同一档
+_VARIANT_ICON = "document"           # 「另一份文档」语义，与 cover 大图的角色不同
+_VARIANT_ICON_GAP = SPACE_SM         # 图标 → 变体名 8
+_VARIANT_PAD_X = SPACE_XS            # 行内横向内距 4：悬停底色留一口气
 
 # 行分隔线 = hairline 的 subtle 档：72px 行已有留白撑开，线只做弱提示，
 # 与 Divider(tone="subtle") 的 alpha 一致（组件库同一语义只有一种取值）。
@@ -335,7 +386,7 @@ def _cover_source_rect(pixmap: QPixmap, target_w: int, target_h: int) -> QRect:
 
 @dataclass(slots=True)
 class _RowData:
-    """一行书架的绘制数据（书名 / 译文名 / 元信息 / 状态 / 页码）。"""
+    """一行书架的绘制数据（书名 / 译文名 / 元信息 / 状态 / 页码 / 变体数）。"""
 
     doc_id: int
     title: str
@@ -344,6 +395,17 @@ class _RowData:
     status: str
     tone: str
     progress: str
+    variants: int = 0          # 该条目挂着的译文变体数（0 = 只有原文）
+
+    def badge_text(self) -> str:
+        """徽标文案：多个变体时补数量。
+
+        1 个变体是常态（真实库 91 个条目里绝大多数只有 1 个），补成「已译 · 1」只
+        增加噪音；≥2 才补，让「这一条下面挂了不止一份译文」一眼可见。
+        """
+        if self.variants > 1:
+            return f"{self.status} · {self.variants}"
+        return self.status
 
 
 @dataclass
@@ -485,8 +547,9 @@ class _ShelfDelegate(QStyledItemDelegate):
         # 书名基线固定 = 封面上缘（三行时 8 + 56 正好填满封面高度，不多不少）
         top = row_top + _ROW_PAD_Y
 
-        # 状态徽标：右缘对齐、与书名同行
-        badge_w = min(self._badge_width(row.status), text_w)
+        # 状态徽标：右缘对齐、与书名同行（文案含变体数量，见 _RowData.badge_text）
+        badge_text = row.badge_text()
+        badge_w = min(self._badge_width(badge_text), text_w)
         badge_rect = QRect(
             right - badge_w, top + (h_title - _BADGE_H) // 2, badge_w, _BADGE_H
         )
@@ -503,7 +566,7 @@ class _ShelfDelegate(QStyledItemDelegate):
                     row.title, Qt.TextElideMode.ElideRight, title_w
                 ),
             )
-        self._paint_badge(painter, badge_rect, row.status, row.tone)
+        self._paint_badge(painter, badge_rect, badge_text, row.tone)
 
         # 第二行：标题译文（只在真有译文时占位，不写「暂无译文」这类文案）
         y = top + h_title + _LINE_GAP
@@ -825,6 +888,104 @@ class _InfoBadge(QWidget):
         self.update()
 
 
+class _VariantRow(QWidget):
+    """变体区一行：图标 ＋ 变体名（单行省略号），整行可点。
+
+    只在「单选一篇、且这篇挂着变体」时存在，最多几条，所以直接上控件 —— 449 行的
+    「零控件」约束只针对列表行，这里不适用。悬停 surface_hover、无 focus 矩形、
+    不投影、不写「点击打开」这类说明文字（图标 ＋ 名字本身就是全部信息）。
+    """
+
+    activated = Signal(int, str)      # (doc_id, 变体路径)：打开由主窗口接线
+
+    def __init__(
+        self, doc_id: int, path: str, label: str, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._doc_id = int(doc_id)
+        self._path = path
+        self._label = label or "译文"
+        self._hover = False
+        self._font = create_body_font(TYPE_META, WEIGHT_REGULAR)
+        self._fm = QFontMetrics(self._font)
+        self.setFixedHeight(_VARIANT_ROW_H)
+        self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        # 名字被省略号截断时，完整名字走 tooltip（只放名字，不写操作说明）
+        self.setToolTip(self._label)
+
+    # ── 只读属性（探针 / 自检）───────────────────────────────
+
+    def doc_id(self) -> int:
+        return self._doc_id
+
+    def path(self) -> str:
+        return self._path
+
+    def label(self) -> str:
+        return self._label
+
+    # ── 绘制 ────────────────────────────────────────────────
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        tp = theme()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        rect = self.rect()
+        if self._hover:
+            shape = QPainterPath()
+            shape.addRoundedRect(QRectF(rect), RADIUS_SM, RADIUS_SM)
+            painter.fillPath(shape, tp.surface_hover)
+        # 图标与名字各自取主题色：图标退一档，名字用正文的次级色（与作者行同色）
+        painter.drawPixmap(
+            QRect(
+                _VARIANT_PAD_X,
+                (rect.height() - ICON_SM) // 2,
+                ICON_SM,
+                ICON_SM,
+            ),
+            svg_pixmap(_VARIANT_ICON, tp.text_secondary, ICON_SM),
+        )
+        text_left = _VARIANT_PAD_X + ICON_SM + _VARIANT_ICON_GAP
+        text_w = rect.width() - text_left - _VARIANT_PAD_X
+        if text_w > 0:
+            painter.setFont(self._font)
+            painter.setPen(tp.text_secondary)
+            painter.drawText(
+                QRect(text_left, 0, text_w, rect.height()),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                self._fm.elidedText(
+                    self._label, Qt.TextElideMode.ElideRight, text_w
+                ),
+            )
+        painter.end()
+
+    # ── 交互 ────────────────────────────────────────────────
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().enterEvent(event)
+        if not self._hover:
+            self._hover = True
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().leaveEvent(event)
+        if self._hover:
+            self._hover = False
+            self.update()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton and self.rect().contains(
+            event.position().toPoint()
+        ):
+            self.activated.emit(self._doc_id, self._path)
+
+    def refresh_theme(self) -> None:
+        self.update()
+
+
 class _DocumentInfoPanel(QWidget):
     """「论文信息」：选中单篇时显示已登记的元数据（全部只读）。
 
@@ -836,7 +997,14 @@ class _DocumentInfoPanel(QWidget):
     期刊页码）→ DOI → 年份·页数·读至 → 徽标 → 摘要（≤4 行）。v3 书目字段
     （publication / doi / abstract_note / pages_range）缺项就整行不占位；PDF 页数取
     page_count、期刊页码取 pages_range，两个来源不混用。
+
+    变体区（schema v5，一个条目 = 原文 ＋ 若干译文/附件）：条目挂着变体时，状态徽标
+    下方多一块变体区，每条一行（图标 ＋ 变体名、整行可点，点击只发 variant_activated
+    信号，真正加载 PDF 是主窗口的事）；没有变体就整块 hide —— 不留空位、不写
+    「无译文」这类说明文字。
     """
+
+    variant_activated = Signal(int, str)   # (doc_id, 变体路径)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -939,6 +1107,15 @@ class _DocumentInfoPanel(QWidget):
         badge_row.addStretch(1)
         body.addLayout(badge_row)
 
+        # 变体区紧贴状态徽标下方：没有变体时整块不占位（hide，不是留空白）
+        self._variant_rows: list[_VariantRow] = []
+        self._variants = QWidget(content)
+        self._variants_layout = QVBoxLayout(self._variants)
+        self._variants_layout.setContentsMargins(0, 0, 0, 0)
+        self._variants_layout.setSpacing(0)
+        self._variants.setVisible(False)
+        body.addWidget(self._variants)
+
         # 摘要固定收在最末：4 行封顶，再长也不撑爆面板（超高整体交给外层滚动）
         self._abstract = _TextBlock(
             TYPE_META,
@@ -981,8 +1158,18 @@ class _DocumentInfoPanel(QWidget):
 
     # ── 内容 ────────────────────────────────────────────────
 
-    def show_document(self, doc: Document, status_text: str, tone: str) -> None:
-        """渲染一篇文档；缺字段的块直接隐藏（不补「未知」这类占位文字）。"""
+    def show_document(
+        self,
+        doc: Document,
+        status_text: str,
+        tone: str,
+        variants: list[dict] | None = None,
+    ) -> None:
+        """渲染一篇文档；缺字段的块直接隐藏（不补「未知」这类占位文字）。
+
+        variants 由面板在「单选 ＋ 该条目确有变体」时查一次给进来（0 变体不查库）；
+        传空列表就等于这条没有变体，变体区整块收起。
+        """
         self._doc_id = int(doc.id)
         self._empty.setVisible(False)
         for widget in self._detail:
@@ -994,6 +1181,7 @@ class _DocumentInfoPanel(QWidget):
         self._doi.set_text(doc.doi)
         self._meta.set_text(self._meta_line(doc))
         self._badge.set_badge(status_text, tone)
+        self._set_variants(self._doc_id, variants or [])
         self._abstract.set_text(doc.abstract_note)
         self.refresh_cover()
         self._scroll.verticalScrollBar().setValue(0)
@@ -1003,9 +1191,40 @@ class _DocumentInfoPanel(QWidget):
         self._doc_id = 0
         for widget in self._detail:
             widget.setVisible(False)
+        self._set_variants(0, [])
         self._empty.setText("未选择文档" if selected <= 0 else f"已选择 {selected} 篇")
         self._empty.setVisible(True)
         self._scroll.verticalScrollBar().setValue(0)
+
+    def variant_rows(self) -> list["_VariantRow"]:
+        """当前显示的变体行（探针 / 自检用）。"""
+        return list(self._variant_rows)
+
+    def _set_variants(self, doc_id: int, variants: list[dict]) -> None:
+        """重建变体区：没有变体整块收起，不留空位、不写占位文字。"""
+        while self._variants_layout.count():
+            item = self._variants_layout.takeAt(0)
+            widget = item.widget()
+            if widget is not None:
+                widget.hide()
+                widget.deleteLater()
+        self._variant_rows.clear()
+        if doc_id and variants:
+            for variant in variants:
+                row = _VariantRow(
+                    doc_id,
+                    str(variant.get("path") or ""),
+                    str(variant.get("label") or ""),
+                    self._variants,
+                )
+                row.activated.connect(self._on_variant_activated)
+                self._variants_layout.addWidget(row)
+                self._variant_rows.append(row)
+        self._variants.setVisible(bool(self._variant_rows))
+
+    def _on_variant_activated(self, doc_id: int, path: str) -> None:
+        """变体行被点：只转发信号，不在这里加载 PDF。"""
+        self.variant_activated.emit(doc_id, path)
 
     def refresh_cover(self, doc_id: int | None = None) -> None:
         """封面就绪后只换图（doc_id 不匹配就忽略，避免串图）。"""
@@ -1614,6 +1833,98 @@ class _FacetSidebar(QWidget):
         self._rebuild()
 
 
+class _SidebarGrip(QWidget):
+    """侧栏与列表之间那条 1px 竖线 —— 可以左右拖动改侧栏宽。
+
+    视觉仍是 1px 竖线（居中绘制、与 Divider 同色，hover/拖拽时用强档），命中区放宽
+    到 _GRIP_W（6px）：1px 的线直接拖动是点不中的，「可发现」靠的就是这 5px。
+    左右箭头光标、双击复位。拖拽只改侧栏 fixedWidth，不重建任何行表，所以既不闪
+    也不卡；落盘只发生在松手那一下（见 LibraryPanel._on_sidebar_released）。
+    """
+
+    dragged = Signal(int)          # 拖拽中的目标宽（实时生效、不落盘）
+    released = Signal(int)         # 松手：落盘一次
+    reset_requested = Signal()     # 双击：恢复默认宽
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedWidth(_GRIP_W)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Expanding)
+        self.setFocusPolicy(Qt.FocusPolicy.NoFocus)     # 无 focus 矩形
+        self.setCursor(Qt.CursorShape.SplitHCursor)     # 左右箭头
+        self._current = _SIDEBAR_W      # 侧栏当前宽（面板每次应用宽度时同步）
+        self._min = _SIDEBAR_DRAG_MIN
+        self._max = _SIDEBAR_DRAG_MAX
+        self._press_x = 0
+        self._press_w = 0
+        self._dragging = False
+        self._hover = False
+
+    # ── 面板注入 ────────────────────────────────────────────
+
+    def set_current_width(self, width: int) -> None:
+        self._current = max(0, int(width))
+
+    def set_bounds(self, min_w: int, max_w: int) -> None:
+        self._min = max(1, int(min_w))
+        self._max = max(self._min, int(max_w))
+
+    # ── 绘制 ────────────────────────────────────────────────
+
+    def paintEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        tp = theme()
+        painter = QPainter(self)
+        painter.fillRect(
+            QRect((self.width() - 1) // 2, 0, 1, self.height()),
+            hairline(tp, strong=self._hover or self._dragging),
+        )
+        painter.end()
+
+    def refresh_theme(self) -> None:
+        self.update()
+
+    # ── 交互 ────────────────────────────────────────────────
+
+    def enterEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().enterEvent(event)
+        if not self._hover:
+            self._hover = True
+            self.update()
+
+    def leaveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().leaveEvent(event)
+        if self._hover and not self._dragging:
+            self._hover = False
+            self.update()
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        self._dragging = True
+        self._press_x = int(event.globalPosition().x())
+        self._press_w = self._current
+        self.update()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if not self._dragging:
+            return
+        delta = int(event.globalPosition().x()) - self._press_x
+        width = max(self._min, min(self._max, self._press_w + delta))
+        if width != self._current:
+            self.dragged.emit(width)
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() != Qt.MouseButton.LeftButton or not self._dragging:
+            return
+        self._dragging = False
+        self.update()
+        self.released.emit(self._current)
+
+    def mouseDoubleClickEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.reset_requested.emit()
+
+
 class LibraryPanel(QWidget):
     """书架：读 documents 表，双击打开，右键移入回收站。"""
 
@@ -1622,6 +1933,8 @@ class LibraryPanel(QWidget):
     rough_selected = Signal(int)         # doc_id
     about_to_delete = Signal(int)        # doc_id（删除前先释放 viewer 句柄）
     counts_changed = Signal(int, int)    # (显示篇数, 总篇数)：页头计数跟着筛选走
+    variants_requested = Signal(int, str)  # (doc_id, 变体路径)：打开该条目的某个译文变体
+    sidebar_width_changed = Signal(int)    # 侧栏被拖宽 / 复位后的新宽度（页头跟着走）
 
     def __init__(self, library: Library, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1631,13 +1944,15 @@ class LibraryPanel(QWidget):
         self._shown = 0
         self._theme_refreshing = False
         self._inset = shelf_inset(0)
+        # 用户拖出来的侧栏宽（0 = 没拖过 → 走 shelf_frame 的档位默认 232/200）
+        self._sidebar_pref = self._load_sidebar_pref()
         self._bar_layout: QHBoxLayout | None = None
         self._content_layout: QHBoxLayout | None = None
         # facets() 一次算好缓存：列表刷新（切分类 / 搜索 / 状态）不再碰数据层
         self._facets: dict = {}
         self._facets_signature = -1
         self._sidebar: _FacetSidebar | None = None
-        self._sidebar_divider: Divider | None = None
+        self._grip: _SidebarGrip | None = None
         # 列表下标 → (doc_id, uid, source_path)：封面按可见行批量请求时用，避免 QVariant 往返
         self._doc_refs: list[tuple[int, str, str]] = []
         # doc_id → (Document, 状态文案, 语义档)：右侧信息面板只读这份行数据，
@@ -1730,19 +2045,27 @@ class LibraryPanel(QWidget):
         self._sidebar = _FacetSidebar(self)
         self._sidebar.selection_changed.connect(self._on_facet_changed)
 
+        # 侧栏宽度可拖：分隔条自己只报「想变多宽」，落盘与应用都归面板管
+        self._grip = _SidebarGrip(self)
+        self._grip.dragged.connect(self._on_sidebar_dragged)
+        self._grip.released.connect(self._on_sidebar_released)
+        self._grip.reset_requested.connect(self._on_sidebar_reset)
+
         content = QHBoxLayout()
         content.setContentsMargins(self._inset, 0, self._inset, 0)
         content.setSpacing(0)
         self._content_layout = content
         content.addWidget(self._sidebar, 0)
-        # 三栏只用 1px 竖线分隔，不用色块（§5.3 描边是唯一的层次手段）
-        self._sidebar_divider = Divider("vertical")
-        content.addWidget(self._sidebar_divider, 0)
+        # 三栏只用 1px 线分隔，不用色块（§5.3 描边是唯一的层次手段）；
+        # 侧栏那条线现在是可拖拽的分隔条（视觉仍 1px、命中区 6px）
+        content.addWidget(self._grip, 0)
         content.addLayout(list_host, 1)
         content.addWidget(Divider("vertical"), 0)
 
         self._info = _DocumentInfoPanel(self)
         self._info.set_cover_loader(self._covers)
+        # 变体行被点 → 面板只转发信号；真正打开 PDF 是主窗口的事
+        self._info.variant_activated.connect(self.variants_requested.emit)
         content.addWidget(self._info, 0)
         root.addLayout(content, 1)
 
@@ -1769,7 +2092,9 @@ class LibraryPanel(QWidget):
     def _sync_content_frame(self) -> None:
         if self._bar_layout is None:      # 构造尚未完成
             return
-        inset, sidebar_w, info_w = shelf_frame(self.width())
+        inset, sidebar_w, info_w = shelf_frame(
+            self.width(), self._sidebar_pref or None
+        )
         if inset != self._inset:
             self._inset = inset
             self._bar_layout.setContentsMargins(inset, 0, inset, 0)
@@ -1777,13 +2102,83 @@ class LibraryPanel(QWidget):
                 self._content_layout.setContentsMargins(inset, 0, inset, 0)
             self._delegate.set_content_inset(0)
             self._list.viewport().update()
-        # 三栏宽度随窗口重算：侧栏 232↔200、信息面板 300↔260，列表吃剩下的
+        # 三栏宽度随窗口重算：侧栏（用户拖过的宽 / 档位默认）、信息面板、列表吃剩下的
         if self._sidebar is not None and self._sidebar.width() != sidebar_w:
             self._sidebar.setFixedWidth(sidebar_w)
+            self.sidebar_width_changed.emit(sidebar_w)
+        if self._grip is not None:
+            self._grip.set_current_width(sidebar_w)
+            self._grip.set_bounds(_SIDEBAR_DRAG_MIN, self._drag_max_sidebar_w(inset))
         if self._info is not None:
             self._info.set_panel_width(info_w)
         # 尺寸变化会改变可见行范围：每次都重新排队一次封面（已缓存的直接跳过）
         QTimer.singleShot(0, self._request_visible_covers)
+
+    # ── 侧栏宽度（可拖 + 记住）──────────────────────────────
+
+    def sidebar_width(self) -> int | None:
+        """用户拖出来的侧栏宽；没拖过返回 None（页头与外壳框走档位默认）。"""
+        return self._sidebar_pref or None
+
+    def _drag_max_sidebar_w(self, inset: int) -> int:
+        """拖拽上限：不超过设计上限，并且要给列表留出 _LIST_MIN_W。
+
+        这里按信息面板的**下限**算，不看它当前被压到多少 —— 否则拖拽中途信息面板
+        一变，可拖上限就跟着跳，手感会发飘。
+        """
+        room = (
+            self.width()
+            - 2 * int(inset)
+            - _GRIP_W
+            - HAIRLINE
+            - _INFO_W_MIN
+            - _LIST_SCROLLBAR_W
+            - _LIST_MIN_W
+        )
+        return max(_SIDEBAR_DRAG_MIN, min(_SIDEBAR_DRAG_MAX, room))
+
+    def _on_sidebar_dragged(self, width: int) -> None:
+        """拖拽中：只改布局，不落盘（松手才写一次偏好）。"""
+        width = max(_SIDEBAR_DRAG_MIN, min(_SIDEBAR_DRAG_MAX, int(width)))
+        if width == self._sidebar_pref:
+            return
+        self._sidebar_pref = width
+        self._sync_content_frame()
+
+    def _on_sidebar_released(self, width: int) -> None:
+        self._save_sidebar_pref(int(width))
+
+    def _on_sidebar_reset(self) -> None:
+        """双击复位：清掉偏好，回到档位默认宽（宽屏 232）。"""
+        self._sidebar_pref = 0
+        self._save_sidebar_pref(0)
+        self._sync_content_frame()
+
+    @staticmethod
+    def _load_sidebar_pref() -> int:
+        """读用户拖过的侧栏宽；没拖过 / 读不到 / 越界都返回 0（= 未设置）。"""
+        try:
+            from src.ui.services.config_store import ConfigStore
+
+            value = int(ConfigStore().raw_get(_SIDEBAR_PREF_KEY, 0) or 0)
+        except Exception:  # noqa: BLE001 - 偏好读不到不该拖垮书架
+            logger.debug("读取侧栏宽度失败", exc_info=True)
+            return 0
+        if _SIDEBAR_DRAG_MIN <= value <= _SIDEBAR_DRAG_MAX:
+            return value
+        return 0
+
+    @staticmethod
+    def _save_sidebar_pref(width: int) -> None:
+        """写一次偏好（0 = 复位成档位默认）。用动态键，不进 core.config.DEFAULTS。"""
+        try:
+            from src.ui.services.config_store import ConfigStore
+
+            store = ConfigStore()
+            store.raw_set(_SIDEBAR_PREF_KEY, int(width))
+            store.sync()
+        except Exception:  # noqa: BLE001 - 写偏好失败不影响本次会话
+            logger.debug("保存侧栏宽度失败", exc_info=True)
 
     # ── 数据 ───────────────────────────────────────────────
 
@@ -1825,8 +2220,8 @@ class LibraryPanel(QWidget):
         has_facets = self.has_facets()
         self._sidebar.set_facets(facets)
         self._sidebar.setVisible(has_facets)
-        if self._sidebar_divider is not None:
-            self._sidebar_divider.setVisible(has_facets)
+        if self._grip is not None:
+            self._grip.setVisible(has_facets)
         if not has_facets:
             # 非 Zotero 书架：无分类可筛，清掉可能残留的悬空选中
             self._sidebar.set_selection(_SELECTION_ALL)
@@ -1846,7 +2241,10 @@ class LibraryPanel(QWidget):
         filter_key = self._filter.value()
         visible: list[tuple[Document, str]] = []
         for doc in docs:
-            status_key = STATUS_DONE if doc.id in done_ids else doc.status
+            # 「已译」不只等于我们自己的 BabelDoc 结果：Zotero 条目本来就挂着译文
+            # 变体时同样是已译（list() 的子查询已带回 variant_count，不二次查库）
+            translated = doc.id in done_ids or int(doc.variant_count or 0) > 0
+            status_key = STATUS_DONE if translated else doc.status
             if status_key not in _STATUS_TEXT:
                 status_key = "none"
             if filter_key is not None and status_key != filter_key:
@@ -1872,6 +2270,7 @@ class LibraryPanel(QWidget):
                     status=status_text,
                     tone=tone,
                     progress=self._progress_text(doc),
+                    variants=int(doc.variant_count or 0),
                 ),
             )
             self._list.addItem(item)
@@ -2046,10 +2445,26 @@ class LibraryPanel(QWidget):
             entry = self._rows_by_doc.get(ids[0])
             if entry is not None:
                 doc, status_text, tone = entry
-                self._info.show_document(doc, status_text, tone)
+                self._info.show_document(
+                    doc, status_text, tone, variants=self._variants_of(doc)
+                )
                 self._covers.request(doc.id, doc.uid, doc.source_path)
                 return
         self._info.show_placeholder(len(ids))
+
+    def _variants_of(self, doc: Document) -> list[dict]:
+        """条目挂着的变体列表。
+
+        只在「单选一篇、且 variant_count > 0」时查这一次（0 变体直接返回空 → 不查库），
+        所以列表 refresh 的性能一点没动；这里查的是被选中那一篇，最多几行。
+        """
+        if int(getattr(doc, "variant_count", 0) or 0) <= 0:
+            return []
+        try:
+            return self._lib.documents.list_variants(doc.id)
+        except Exception:  # noqa: BLE001 - 变体读不到不该拖垮信息面板
+            logger.debug("读取译文变体失败", exc_info=True)
+            return []
 
     def _doc_id_at(self, item: QListWidgetItem | None) -> int:
         if item is None:
