@@ -166,7 +166,7 @@ class _ShelfDelegate(QStyledItemDelegate):
             painter.setPen(tp.text_secondary)
             painter.drawText(
                 meta_rect,
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 fm.elidedText(meta, Qt.TextElideMode.ElideRight, meta_rect.width()),
             )
 

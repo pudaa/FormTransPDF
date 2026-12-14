@@ -33,6 +33,7 @@ from PySide6.QtCore import (
 from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import (
     QApplication,
+    QStackedWidget,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -174,6 +175,8 @@ class MainWindow(
         self._connect_signals()
         self._migrate_legacy_history()  # 旧版平铺输出一次性入库（幂等）
         self._import_zotero()           # 首次启动把 Zotero 库登记进书架
+        self._show_page(self.LIBRARY_PAGE)
+        self._refresh_library_caption()
         self._history.refresh()
         self.setAcceptDrops(True)
         self._start_engine_load()
@@ -326,43 +329,36 @@ class MainWindow(
         self._toolbar = self._build_toolbar()
         root.addWidget(self._toolbar)
 
-        # ── 内容行：侧边栏 + 主区域（内部布局不变）──────────
-        content = QWidget()
-        content_layout = QHBoxLayout(content)
-        content_layout.setContentsMargins(0, 0, 0, 0)
-        content_layout.setSpacing(0)
+        # ── 页面栈：书架页 / 阅读器页 ─────────────────────────
+        self._stack = QStackedWidget()
+        root.addWidget(self._stack, stretch=1)
 
-        self._sidebar = self._build_sidebar()
-        content_layout.addWidget(self._sidebar)
+        # 书架页：页头（标题/计数/导入）+ 书架主体
+        self._sidebar = self._build_library_body()
+        self._sidebar_sep = QFrame()          # 旧侧栏分隔线（保留属性以兼容主题刷新）
+        self._sidebar_sep.setVisible(False)
+        from src.ui.pages import LibraryPage, ReaderPage
 
-        self._sidebar_sep = QFrame()
-        self._sidebar_sep.setFrameShape(QFrame.Shape.VLine)
-        self._sidebar_sep.setMinimumWidth(0)  # 允许动画收缩到 0
-        self._sidebar_sep.setStyleSheet(f"color: {tp.divider.name()};")
-        content_layout.addWidget(self._sidebar_sep)
+        self._library_page = LibraryPage(self._sidebar)
+        self._library_page.import_requested.connect(self._on_select_file)
+        self._stack.addWidget(self._library_page)
 
-        main_area = QWidget()
-        main_layout = QVBoxLayout(main_area)
-        main_layout.setContentsMargins(0, 0, 0, 0)
-        main_layout.setSpacing(0)
-
+        # 阅读器页：标签行 + 视口
+        self._reader_page = ReaderPage()
         self._tab_row = self._build_tab_row()
-        main_layout.addWidget(self._tab_row)
+        self._reader_page.attach(self._tab_row, 0)
 
         self._viewer_kind = self._required_viewer_kind()
         self._viewer = self._create_viewer(self._viewer_kind)
         self._viewer.text_selected.connect(self._on_text_selected)
         self._viewer.translate_requested.connect(self._on_viewer_translate_requested)
-        # 监听 viewer 尺寸变化（侧边栏动画/窗口缩放），实时跟随重定位 minimap
         self._viewer.installEventFilter(self)
-        main_layout.addWidget(self._viewer, stretch=1)
-        self._main_layout = main_layout  # 供粗糙布局切换时重建 viewer
+        self._reader_page.attach(self._viewer, 1)
+        self._main_layout = self._reader_page.body_layout()
 
         # 缩略图导航（覆盖在 PDF 查看器右上角）
         self._create_minimap()
-        content_layout.addWidget(main_area, stretch=1) # 主内容区域
-
-        root.addWidget(content, stretch=1)
+        self._stack.addWidget(self._reader_page)
 
         # ── 底部状态条：状态文字 + 翻译进度（原来挤在侧栏里）──
         root.addWidget(self._build_status_bar())
@@ -417,44 +413,22 @@ class MainWindow(
 
     # ── 侧边栏 ───────────────────────────────────────────────
 
-    def _build_sidebar(self) -> QWidget:
+    def _build_library_body(self) -> QWidget:
+        """书架主体：搜索 + 筛选 + 列表（原侧栏，现在占满整页宽度）。"""
         tp = self._tp
-        sidebar = QWidget()
-        # 不使用 setFixedWidth —— 它会同时锁定 min/max 宽度，后续动画无法收缩
-        sidebar.setMinimumWidth(0)
-        sidebar.setMaximumWidth(self.SIDEBAR_WIDTH)
-        sidebar.resize(self.SIDEBAR_WIDTH, sidebar.height())
-        sidebar.setObjectName("sidebar")
-        sidebar.setStyleSheet(f"QWidget#sidebar {{ background-color: {tp.background.name()}; }}")
-
-        layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(12, 8, 12, 10)
-        layout.setSpacing(6)
-
-        # 书架标题（不写操作说明，靠标题与列表本身引导）
-        brand = QLabel("书架")
-        brand.setObjectName("brandLabel")
-        brand.setStyleSheet(
-            f"color: {tp.text_primary.name()}; background: transparent;"
-            " font-size: 11pt; font-weight: 600;"
+        body = QWidget()
+        body.setObjectName("sidebar")  # 沿用旧 objectName：主题刷新逻辑无需改动
+        body.setStyleSheet(
+            f"QWidget#sidebar {{ background-color: {tp.background.name()}; }}"
         )
-        layout.addWidget(brand)
 
-        # 标题与列表之间的细线（theme 切换时由 _refresh_theme 更新颜色）
-        self._sidebar_divider = QFrame()
-        self._sidebar_divider.setObjectName("sidebarDivider")
-        self._sidebar_divider.setFrameShape(QFrame.Shape.HLine)
-        self._sidebar_divider.setStyleSheet(
-            f"QFrame#sidebarDivider {{ background: {tp.divider.name()};"
-            "border: none; min-height: 1px; max-height: 1px; }"
-        )
-        layout.addWidget(self._sidebar_divider)
+        layout = QVBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        # 侧栏唯一常驻内容：书架
         self._history = LibraryPanel(self._library)
         layout.addWidget(self._history, stretch=1)
-
-        return sidebar
+        return body
 
     # ── 顶栏 ─────────────────────────────────────────────────
 
@@ -468,10 +442,12 @@ class MainWindow(
         layout.setContentsMargins(8, 0, 8, 0)
         layout.setSpacing(8)
 
-        # 收起按钮
-        self._toggle_btn = self._make_icon_btn("☰", "收起 / 展开侧边栏", width=38)
-        self._toggle_btn.clicked.connect(self._toggle_sidebar)
-        layout.addWidget(self._toggle_btn)
+        # 返回书架（仅在阅读器页显示）
+        self._nav_btn, _ = self._make_tool_icon_btn("shelf", "返回书架", width=38)
+        self._nav_btn.setVisible(False)
+        self._nav_btn.clicked.connect(self._go_library)
+        self._toggle_btn = self._nav_btn   # 兼容旧引用
+        layout.addWidget(self._nav_btn)
 
         brand = QLabel("FormTransPDF")
         brand.setStyleSheet(
@@ -679,7 +655,7 @@ class MainWindow(
             f"}}"
         )
         for btn in [
-            self._toggle_btn,
+            self._nav_btn,
             self._theme_btn,
             self._minimap_btn,
             self._translate_quick_btn,
@@ -961,6 +937,7 @@ class MainWindow(
         self._settings.set_status("就绪 — 请载入 PDF")
         self._sync_rough_ui()
         self._sync_translate_btn()
+        self._go_library()
 
     # ═══════════════════════════════════════════════════════════
     # 粗糙翻译（单按钮三态：原文 → 译文(开始/复用) → 原文）
@@ -1335,6 +1312,70 @@ class MainWindow(
     # 状态条 / 设置窗口 / 主操作
     # ═══════════════════════════════════════════════════════════
 
+    # ═══════════════════════════════════════════════════════════
+    # 页面切换（书架 ⇄ 阅读器）
+    # ═══════════════════════════════════════════════════════════
+
+    LIBRARY_PAGE = 0
+    READER_PAGE = 1
+
+    def _show_page(self, index: int) -> None:
+        if not hasattr(self, "_stack"):
+            return
+        self._stack.setCurrentIndex(index)
+        self._apply_page_context()
+
+    def _go_library(self) -> None:
+        """回到书架页（不关闭标签，阅读状态原样保留）。"""
+        self._show_page(self.LIBRARY_PAGE)
+        self._refresh_library_caption()
+
+    def _go_reader(self) -> None:
+        self._show_page(self.READER_PAGE)
+
+    def _is_reader_page(self) -> bool:
+        return bool(hasattr(self, "_stack")) and self._stack.currentIndex() == self.READER_PAGE
+
+    def _apply_page_context(self) -> None:
+        """按当前页决定工具栏可见性：书架页只留全局动作，阅读器页才出现阅读控件。"""
+        reader = self._is_reader_page()
+        nav = getattr(self, "_nav_btn", None)
+        if nav is not None:
+            nav.setVisible(reader)
+        for attr in (
+            "_zoom_label",
+            "_minimap_btn",
+            "_translate_quick_btn",
+            "_auto_translate_switch",
+            "_download_btn",
+            "_translate_toolbar_btn",
+        ):
+            widget = getattr(self, attr, None)
+            if widget is not None:
+                widget.setVisible(reader)
+        for btn in getattr(self, "_zoom_btns", []):
+            btn.setVisible(reader)
+
+    def _refresh_library_caption(self) -> None:
+        """页头计数：总篇数 · 已译篇数。"""
+        page = getattr(self, "_library_page", None)
+        if page is None:
+            return
+        try:
+            total = self._library.documents.count()
+            # 迁移进来的老结果只有 documents.status='done'，没有 translations 行，
+            # 所以两个口径要取并集，否则页头会出现"全列表已译、计数却是 0"。
+            done_by_status = int(
+                self._library.conn.execute(
+                    "SELECT COUNT(*) FROM documents"
+                    " WHERE deleted_at IS NULL AND status = 'done'"
+                ).fetchone()[0]
+            )
+            done = max(done_by_status, len(self._library.translations.doc_ids_with_output()))
+        except Exception:  # noqa: BLE001 - 计数失败不应影响界面
+            return
+        page.set_caption(f"{total} 篇 · 已译 {done} 篇")
+
     def _build_status_bar(self) -> QWidget:
         """窗口底部状态条：状态文字 + 翻译进度。"""
         tp = self._tp
@@ -1414,8 +1455,10 @@ class MainWindow(
     # ═══════════════════════════════════════════════════════════
 
     def _on_library_open(self, doc_id: int) -> None:
-        """书架双击 → 打开文档（实现见 _HistoryFlowMixin._open_document）。"""
+        """书架双击 → 打开文档并切到阅读器页。"""
         self._open_document(doc_id)
+        if self._active_doc_tab() is not None:
+            self._go_reader()
 
     def _rough_sidecar_path(self, tab) -> Path:
         """粗译缓存落位：已入库文档放自己的目录，未入库退化为旧 output 布局。"""
@@ -1519,6 +1562,8 @@ class MainWindow(
 
         self._download_btn.setEnabled(False)
         self._history.refresh()  # 新文档立即出现在书架
+        self._refresh_library_caption()
+        self._go_reader()
 
         # 若该文件已翻译过，给出可复用提示（真正复用发生在点击「翻译」时）
         if content_hash or bytes_hash:

@@ -1,6 +1,9 @@
 """
 主题系统 — 双主题：Gilded Ink（鎏金墨韵·暗）+ Vellum（羊皮纸·亮）
 
+美术方向 v1.0（docs/ART_DIRECTION.md）：Notion 结构 + 鎏金签章。
+纸取中性暖白（Notion 骨），金只做「签章」：品牌字标 / 主行动 / 选中金条 / 进度评分。
+
 Design Direction
 ----------------
 - **Dark**:  Warm Industrial + Scholarly Editorial  → "Darkroom for Documents"
@@ -76,10 +79,10 @@ def create_mono_font(size: int = 10) -> QFont:
 # 文档型应用的字阶是"小步长、多层级"：阅读界面大量使用 9~13pt，
 # 只有页标题才上到 22/28pt，避免出现营销页式的大字标题。
 
-TYPE_DISPLAY = 28      # 空态页 / 欢迎页主标题
-TYPE_TITLE = 22        # 页面主标题（书架、设置分区）
-TYPE_HEADLINE = 17     # 阅读器文档名 / 卡片区标题
-TYPE_SUBTITLE = 15     # 分区标题
+TYPE_DISPLAY = 26      # 空态页 / 欢迎页主标题
+TYPE_TITLE = 20        # 页面主标题（书架、设置分区）
+TYPE_HEADLINE = 16     # 阅读器文档名 / 卡片区标题
+TYPE_SUBTITLE = 14     # 分区标题
 TYPE_BODY_LG = 12      # 卡片标题、正文强调
 TYPE_BODY = 11         # 正文 / 表单值
 TYPE_META = 10         # 次要信息、状态、说明
@@ -97,10 +100,10 @@ WEIGHT_SEMIBOLD = 600
 WEIGHT_BOLD = 700
 
 # 行高倍率 — QSS 不支持 line-height，这里给 QFontMetrics 与富文本排版使用
-LINE_HEIGHT_TIGHT = 1.25
-LINE_HEIGHT_SNUG = 1.4
-LINE_HEIGHT_NORMAL = 1.55
-LINE_HEIGHT_RELAXED = 1.75   # 阅读正文默认
+LINE_HEIGHT_TIGHT = 1.20
+LINE_HEIGHT_SNUG = 1.35
+LINE_HEIGHT_NORMAL = 1.50
+LINE_HEIGHT_RELAXED = 1.70   # 阅读正文默认
 
 
 def line_spacing(font: QFont, ratio: float = LINE_HEIGHT_NORMAL) -> int:
@@ -122,14 +125,16 @@ SPACE_XL = 24      # 分区之间
 SPACE_XXL = 32     # 页面级留白
 SPACE_XXXL = 48    # 阅读区最大留白
 
+SPACE_HUGE = 64    # 空状态上下留白 / 设置页大间距
+
 SPACE_SCALE: tuple[int, ...] = (
     SPACE_NONE, SPACE_XXS, SPACE_XS, SPACE_SM, SPACE_MD,
-    SPACE_LG, SPACE_XL, SPACE_XXL, SPACE_XXXL,
+    SPACE_LG, SPACE_XL, SPACE_XXL, SPACE_XXXL, SPACE_HUGE,
 )
 
 
 def space(step: int) -> int:
-    """取第 step 级间距（0..8）。越界夹到两端，杜绝魔法数。"""
+    """取第 step 级间距（0..9）。越界夹到两端，杜绝魔法数。"""
     return SPACE_SCALE[max(0, min(len(SPACE_SCALE) - 1, step))]
 
 
@@ -141,8 +146,8 @@ def space(step: int) -> int:
 
 RADIUS_NONE = 0
 RADIUS_SM = 3       # 输入框、小按钮、树行
-RADIUS_MD = 6       # 普通按钮、菜单、卡片
-RADIUS_LG = 10      # 面板、抽屉
+RADIUS_MD = 4       # 普通按钮、菜单、卡片
+RADIUS_LG = 8      # 面板、抽屉
 RADIUS_PILL = 999   # 状态徽标
 
 HAIRLINE = 1        # 唯一的描边宽度：1px
@@ -155,6 +160,32 @@ CONTROL_HEIGHT_LG = 38
 TOOLBAR_HEIGHT = 44
 STATUSBAR_HEIGHT = 26
 SIDEBAR_WIDTH = 248
+
+# ── 行高（列表 / 表单）──────────────────────────────────────
+# 书架列表行是 F 型第三笔的锚点，高度由「主键 + 次要信息」两行决定。
+ROW_HEIGHT_SM = 32     # 设置项、侧栏导航行、标签页内行
+ROW_HEIGHT = 44        # 书架列表行（书名 + 作者/年份）
+ROW_HEIGHT_LG = 56     # 带封面缩略图的书架行
+
+# ── 动效时长（ms）───────────────────────────────────────────
+# 文档型应用禁止位移与缩放跳变，只允许颜色过渡；上限 200ms。
+MOTION_FAST = 120      # hover 出入
+MOTION_BASE = 150      # 默认过渡（Notion 基准）
+MOTION_CAP = 200       # 动效上限，超过即违反美术方向
+
+# ── 层级投影（Qt 侧用 QGraphicsDropShadowEffect，QSS 无 box-shadow）──
+ELEVATION_CARD_BLUR = 0        # 卡片无投影：只靠 1px 描边分层
+ELEVATION_POPOVER_Y = 8        # 菜单 / 下拉 / Tooltip / 划词浮条
+ELEVATION_POPOVER_BLUR = 24
+ELEVATION_MODAL_Y = 12         # 对话框 / 确认框
+ELEVATION_MODAL_BLUR = 40
+
+# ── 字距（px，QSS letter-spacing / QFont.setLetterSpacing）──
+TRACKING_DISPLAY = -0.2        # 大标题收紧，避免松散
+TRACKING_LABEL = 0.4           # 眉标 / 徽标全大写时放开
+
+# ── 阅读区 ─────────────────────────────────────────────────
+
 READING_MEASURE_MAX = 760   # 正文单栏最大行宽，可读性上限
 
 
@@ -289,6 +320,10 @@ class ThemePalette:
     scrim: QColor = None               # type: ignore[assignment]
     shadow: QColor = None              # type: ignore[assignment]
 
+    # 链接（论文 DOI / URL / 引用跳转）——与 accent 语义分离
+    link: QColor = None                # type: ignore[assignment]
+    link_hover: QColor = None          # type: ignore[assignment]
+
     def __post_init__(self) -> None:
         """补齐新增令牌的默认值——只依赖既有字段，旧构造点无需修改。"""
         if self.surface_sunken is None:
@@ -317,6 +352,10 @@ class ThemePalette:
             self.info_muted = mix(self.surface, self.info, 0.16)
         if self.scrim is None:
             self.scrim = alpha("#000000", 0.62 if self.mode == ThemeMode.DARK else 0.34)
+        if self.link is None:
+            self.link = self.info
+        if self.link_hover is None:
+            self.link_hover = mix(self.link, self.text_primary, 0.22)
         if self.shadow is None:
             self.shadow = alpha("#000000", 0.55 if self.mode == ThemeMode.DARK else 0.16)
 
@@ -329,41 +368,43 @@ DARK_PALETTE = ThemePalette(
     name="Gilded Ink · 鎏金墨韵",
     mode=ThemeMode.DARK,
 
-    canvas=QColor("#0d0d0d"),
-    background=QColor("#16161a"),
-    surface=QColor("#1e1e24"),
-    surface_hover=QColor("#25252c"),
+    canvas=QColor("#0c0c0b"),
+    background=QColor("#151514"),
+    surface=QColor("#1d1d1b"),
+    surface_hover=QColor("#262624"),
 
-    accent=QColor("#d4a853"),
-    accent_hover=QColor("#e8c97a"),
-    accent_press=QColor("#b8943d"),
-    accent_muted=QColor("#3d3524"),
+    accent=QColor("#d6ae63"),
+    accent_hover=QColor("#e8c887"),
+    accent_press=QColor("#b8933f"),
+    accent_muted=QColor("#3a321f"),
 
-    text_primary=QColor("#e3ded1"),
-    text_secondary=QColor("#968f7f"),
-    text_disabled=QColor("#4a4640"),
+    text_primary=QColor("#e6e3dc"),
+    text_secondary=QColor("#9c978c"),
+    text_disabled=QColor("#6a665e"),
 
-    error=QColor("#c8675c"),
-    success=QColor("#6aa87c"),
-    warning=QColor("#d4943a"),
+    error=QColor("#d0705f"),
+    success=QColor("#6fae83"),
+    warning=QColor("#d99a45"),
 
-    divider=QColor("#2f2f37"),
+    divider=QColor("#2c2c29"),
 
     # ── 新增令牌：暗色需要比亮色更"抬"一档，否则细线消失 ──
-    surface_sunken=QColor("#111116"),
-    surface_elevated=QColor("#24242b"),
-    outline=QColor("#35353d"),
-    outline_strong=QColor("#4a4a55"),
-    divider_strong=QColor("#3b3b45"),
-    info=QColor("#7899bb"),
-    accent_soft=QColor("#2b2820"),
+    surface_sunken=QColor("#101010"),
+    surface_elevated=QColor("#232320"),
+    outline=QColor("#383834"),
+    outline_strong=QColor("#4e4e48"),
+    divider_strong=QColor("#40403b"),
+    info=QColor("#7fa3c4"),
+    link=QColor("#6fa8c8"),
+    link_hover=QColor("#8dbfdb"),
+    accent_soft=QColor("#262116"),
     text_inverse=QColor("#14140f"),
-    error_muted=QColor("#33201f"),
-    success_muted=QColor("#1c2a20"),
-    warning_muted=QColor("#322718"),
-    info_muted=QColor("#1e252d"),
+    error_muted=QColor("#2f1e1c"),
+    success_muted=QColor("#1b2a22"),
+    warning_muted=QColor("#2f2418"),
+    info_muted=QColor("#1c2429"),
     scrim=QColor(0, 0, 0, 168),
-    shadow=QColor(0, 0, 0, 140),
+    shadow=QColor(0, 0, 0, 153),
 )
 
 
@@ -375,41 +416,43 @@ LIGHT_PALETTE = ThemePalette(
     name="Vellum · 羊皮纸",
     mode=ThemeMode.LIGHT,
 
-    canvas=QColor("#e8e0d5"),          # 暖象牙底
-    background=QColor("#f5f1ea"),      # 浅羊皮纸
-    surface=QColor("#ffffff"),         # 白卡片
-    surface_hover=QColor("#faf7f2"),   # 悬浮
+    canvas=QColor("#edeae3"),          # 暖象牙底
+    background=QColor("#f7f6f3"),      # 浅羊皮纸
+    surface=QColor("#fffdf9"),         # 白卡片
+    surface_hover=QColor("#efedea"),   # 悬浮
 
-    accent=QColor("#8b6914"),          # 深青铜
-    accent_hover=QColor("#a67c1e"),
-    accent_press=QColor("#6b4f10"),
-    accent_muted=QColor("#f0e6d2"),    # 淡金背景
+    accent=QColor("#7f5f0d"),          # 深青铜
+    accent_hover=QColor("#6f530c"),
+    accent_press=QColor("#5c4509"),
+    accent_muted=QColor("#f1ead6"),    # 淡金背景
 
-    text_primary=QColor("#2c2416"),    # 深墨色
-    text_secondary=QColor("#6b6152"),  # 灰褐色
-    text_disabled=QColor("#b5aa9a"),
+    text_primary=QColor("#37352f"),    # 深墨色
+    text_secondary=QColor("#6f6a61"),  # 灰褐色
+    text_disabled=QColor("#97938a"),
 
-    error=QColor("#a9382b"),
-    success=QColor("#346f3d"),
-    warning=QColor("#8a6408"),
+    error=QColor("#a3352a"),
+    success=QColor("#2f6f45"),
+    warning=QColor("#9c5f12"),
 
-    divider=QColor("#d9d0c1"),
+    divider=QColor("#e9e7e4"),
 
     # ── 新增令牌 ──
-    surface_sunken=QColor("#f7f3ec"),
+    surface_sunken=QColor("#f2f0eb"),
     surface_elevated=QColor("#ffffff"),
-    outline=QColor("#e2d9cb"),
-    outline_strong=QColor("#c9bda9"),
-    divider_strong=QColor("#c4b8a4"),
-    info=QColor("#3f6b8f"),
-    accent_soft=QColor("#f6efe0"),
+    outline=QColor("#e3dfd7"),
+    outline_strong=QColor("#cdc9c0"),
+    divider_strong=QColor("#c8c3b9"),
+    info=QColor("#2b6d8f"),
+    link=QColor("#2b6d8f"),
+    link_hover=QColor("#236b8d"),
+    accent_soft=QColor("#f8f4e8"),
     text_inverse=QColor("#fffdf7"),
-    error_muted=QColor("#f7e3df"),
-    success_muted=QColor("#e4efe4"),
-    warning_muted=QColor("#f6ecd6"),
-    info_muted=QColor("#e5ecf2"),
-    scrim=QColor(44, 36, 22, 92),
-    shadow=QColor(92, 74, 40, 42),
+    error_muted=QColor("#f6e1dc"),
+    success_muted=QColor("#e3efe6"),
+    warning_muted=QColor("#f6ead2"),
+    info_muted=QColor("#e6edf2"),
+    scrim=QColor(44, 40, 32, 92),
+    shadow=QColor(55, 53, 47, 26),
 )
 
 
@@ -436,6 +479,7 @@ class _ColorsProxy:
             "HAIRLINE": "divider", "DIVIDER_STRONG": "divider_strong",
             "ACCENT_SOFT": "accent_soft", "TEXT_INVERSE": "text_inverse",
             "INFO": "info", "SCRIM": "scrim", "SHADOW": "shadow",
+            "LINK": "link", "LINK_HOVER": "link_hover",
         }
         attr_name = mapping.get(upper, name.lower())
         return getattr(self._palette, attr_name, None)
@@ -524,8 +568,8 @@ def build_palette(tp: ThemePalette) -> QPalette:
     p.setColor(QPalette.ColorGroup.Disabled, QPalette.ColorRole.ButtonText, tp.text_disabled)
     p.setColor(QPalette.ColorRole.ToolTipBase, tp.surface_elevated)
     p.setColor(QPalette.ColorRole.ToolTipText, tp.text_primary)
-    p.setColor(QPalette.ColorRole.Link, tp.accent)
-    p.setColor(QPalette.ColorRole.LinkVisited, tp.accent_press)
+    p.setColor(QPalette.ColorRole.Link, tp.link)
+    p.setColor(QPalette.ColorRole.LinkVisited, tp.link_hover)
 
     # ── 新增：让 palette(role) 型 QSS 与原生控件（滑块/表头/滚动条）跟随主题 ──
     p.setColor(QPalette.ColorRole.Mid, tp.divider)          # QSS palette(mid) → 细线
