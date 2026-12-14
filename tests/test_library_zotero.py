@@ -62,11 +62,49 @@ def test_env_override_wins(fake_zotero, tmp_path, monkeypatch):
     assert zotero.find_data_dir() == other
 
 
-def test_parse_metadata_year(fake_zotero):
+def test_parse_metadata_splits_author_year_title(fake_zotero):
+    """「作者 - 年份 - 标题」要拆开：书名不再带前两段（书架只显示真标题）。"""
     pdf = next(iter(zotero.iter_pdf_files(fake_zotero)))
     meta = zotero.parse_metadata(pdf)
-    assert " - " in meta["title"]
     assert meta["year"] in (2007, 1989)
+    assert " - " not in meta["title"]
+    assert meta["title"] in ("Assistance Dilemma", "Situated Cognition")
+    assert meta["authors"] in ("Koedinger", "Brown")
+    assert meta["title_zh"] == ""      # 英文标题没有现成译文
+
+
+def test_parse_metadata_chinese_title_needs_no_translation(tmp_path):
+    """中文文件名：主标题本身就是中文，title_zh 必须留空（否则书架重复显示）。"""
+    pdf = _make_pdf(tmp_path / "storage" / "CCCC" / "蔡世钦 - 2025 - 初高中英语词汇教学衔接策略研究.pdf")
+    meta = zotero.parse_metadata(pdf)
+    assert meta["title"] == "初高中英语词汇教学衔接策略研究"
+    assert meta["authors"] == "蔡世钦"
+    assert meta["year"] == 2025
+    assert meta["title_zh"] == ""
+
+
+def test_merge_meta_reuses_zotero_chinese_title():
+    """Zotero 条目里已有中文标题 → 直接当标题译文复用，并清掉网站后缀。"""
+    base = {"title": "Assistance Dilemma", "authors": "", "year": None, "title_zh": ""}
+    extra = {"title": "援助困境 - 中国知网", "authors": "K. Koedinger", "year": 2007}
+    merged = zotero._merge_meta(base, extra)
+    assert merged["title"] == "Assistance Dilemma"        # 英文标题保留为主键
+    assert merged["title_zh"] == "援助困境"                # 中文标题复用为译文
+    assert merged["authors"] == "K. Koedinger"
+    assert merged["year"] == 2007
+
+
+def test_merge_meta_chinese_paper_prefers_zotero_title():
+    """主标题本来就是中文：用 Zotero 的规范标题当主标题，title_zh 仍留空。"""
+    base = {"title": "教育公平研究", "authors": "", "year": None, "title_zh": ""}
+    extra = {"title": "教育公平研究 - 知网", "authors": "", "year": 2023}
+    merged = zotero._merge_meta(base, extra)
+    assert merged["title"] == "教育公平研究"
+    assert merged["title_zh"] == ""
+
+
+def test_load_zotero_metadata_without_db_returns_empty(tmp_path):
+    assert zotero.load_zotero_metadata(tmp_path) == {}
 
 
 def test_import_from_zotero_is_idempotent(fake_zotero):

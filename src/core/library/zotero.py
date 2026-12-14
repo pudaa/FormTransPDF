@@ -16,6 +16,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import sqlite3
 import time
 from difflib import SequenceMatcher
 from dataclasses import dataclass
@@ -35,6 +36,28 @@ _PREF_RE = re.compile(
     r'user_pref\(\s*"extensions\.zotero\.dataDir"\s*,\s*"((?:[^"\\]|\\.)*)"\s*\)'
 )
 _YEAR_RE = re.compile(r"\b(19|20)\d{2}\b")
+# Zotero 常见命名：「作者 等 - 2007 - 标题」；作者段可能带 "等"/"et al."
+_NAME_SPLIT_RE = re.compile(
+    r"^(?P<authors>.+?)\s*[-–—]\s*(?P<year>(?:19|20)\d{2})\s*[-–—]\s*(?P<title>.+)$"
+)
+_ETAL_RE = re.compile(r"\s*(?:等|et\s+al\.?)\s*$", re.IGNORECASE)
+
+
+# Zotero 里从知网/万方抓来的条目标题常带网站后缀，书架不需要它
+_SITE_SUFFIX_RE = re.compile(
+    r"\s*[-–—]\s*(?:中国知网|知网|CNKI|万方数据|万方|维普网|百度学术)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _has_cjk(text: str) -> bool:
+    """是否含汉字。"""
+    return any("\u4e00" <= ch <= "\u9fff" for ch in (text or ""))
+
+
+def _clean_zotero_title(value: str) -> str:
+    """清掉条目标题里的网站后缀。"""
+    return _SITE_SUFFIX_RE.sub("", (value or "").strip()).strip()
 
 
 @dataclass
@@ -114,11 +137,128 @@ def iter_pdf_files(data_dir: Path) -> list[Path]:
 
 
 def parse_metadata(pdf: Path) -> dict:
-    """从 Zotero 文件名解析标题与年份（习惯命名：作者 - 年份 - 标题）。"""
-    stem = pdf.stem.strip()
-    match = _YEAR_RE.search(stem)
-    year = int(match.group(0)) if match else None
-    return {"title": stem or pdf.name, "year": year, "authors": ""}
+    """解析书目信息：先按「作者 - 年份 - 标题」拆，拆不动再把整个 stem 当标题。
+
+    文件名本身是中文时直接当标题译文（title_zh），免得再花一次翻译。
+    """
+    stem = (pdf.stem or "").strip()
+    title, authors, year = stem, "", None
+    match = _NAME_SPLIT_RE.match(stem)
+    if match:
+        authors = _ETAL_RE.sub("", match.group("authors").strip()).strip()
+        year = int(match.group("year"))
+        title = match.group("title").strip()
+    else:
+        found = _YEAR_RE.search(stem)
+        year = int(found.group(0)) if found else None
+    title = title or pdf.name
+    # 主标题本身就是中文 → 不需要「标题译文」，否则书架会把同一句话显示两遍
+    return {"title": title, "authors": authors, "year": year, "title_zh": ""}
+
+
+def _merge_meta(base: dict, extra: dict | None) -> dict:
+    """文件名解析为主、Zotero 库元数据补位（中英标题按语种分派）。"""
+    if not extra:
+        return base
+    title = base.get("title") or ""
+    title_zh = base.get("title_zh") or ""
+    zotero_title = _clean_zotero_title(extra.get("title") or "")
+    title_is_cjk = _has_cjk(title)
+    if zotero_title:
+        if _has_cjk(zotero_title):
+            if title_is_cjk:
+                # 中英文都指向同一篇中文论文：用 Zotero 的更规范标题当主标题
+                title = zotero_title
+            else:
+                # Zotero 里已经存了中文名 → 直接当标题译文复用，不再花额度翻译
+                title_zh = title_zh or zotero_title
+        elif not title_is_cjk:
+            title = zotero_title
+    return {
+        "title": title,
+        "authors": (extra.get("authors") or "").strip() or base.get("authors") or "",
+        "year": extra.get("year") or base.get("year"),
+        "title_zh": title_zh,
+    }
+
+
+def load_zotero_metadata(data_dir: Path) -> dict[str, dict]:
+    """只读 Zotero 库，取每个附件（storage key）对应的条目元数据。
+
+    返回 {附件 key: {title, authors, year, title_zh}}。Zotero 运行时库被锁，
+    读失败返回空表 —— 调用方必须能容忍（退化到文件名解析）。
+    """
+    db_path = Path(data_dir) / "zotero.sqlite"
+    if not db_path.is_file():
+        return {}
+    conn = None
+    try:
+        conn = sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro&immutable=1", uri=True, timeout=5.0
+        )
+        conn.row_factory = sqlite3.Row
+        # 附件 key 存在 items 表里（itemAttachments 只有 itemID/parentItemID），
+        # storage 目录名用的正是 items.key。
+        attachments = conn.execute(
+            "SELECT ia.itemID AS itemID, it.key AS key, ia.parentItemID AS parentItemID"
+            " FROM itemAttachments ia JOIN items it ON it.itemID = ia.itemID"
+            " WHERE ia.parentItemID IS NOT NULL"
+        ).fetchall()
+        if not attachments:
+            return {}
+        fields: dict[int, dict[str, str]] = {}
+        for row in conn.execute(
+            "SELECT d.itemID AS itemID, f.fieldName AS name, v.value AS value"
+            " FROM itemData d"
+            " JOIN fields f ON f.fieldID = d.fieldID"
+            " JOIN itemDataValues v ON v.valueID = d.valueID"
+            " WHERE f.fieldName IN ('title', 'date')"
+        ):
+            fields.setdefault(int(row["itemID"]), {})[str(row["name"])] = str(
+                row["value"] or ""
+            )
+        creators: dict[int, list[str]] = {}
+        for row in conn.execute(
+            "SELECT ic.itemID AS itemID, c.firstName AS firstName, c.lastName AS lastName"
+            " FROM itemCreators ic JOIN creators c ON c.creatorID = ic.creatorID"
+            " ORDER BY ic.itemID, ic.orderIndex"
+        ):
+            name = " ".join(
+                part
+                for part in ((row["firstName"] or "").strip(), (row["lastName"] or "").strip())
+                if part
+            ).strip()
+            if name:
+                creators.setdefault(int(row["itemID"]), []).append(name)
+    except Exception:  # noqa: BLE001 - 库被占用/版本差异都不该影响启动
+        logger.debug("读取 Zotero 元数据失败（库被占用或结构不兼容）", exc_info=True)
+        return {}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+
+    result: dict[str, dict] = {}
+    for row in attachments:
+        key = str(row["key"] or "")
+        if not key:
+            continue
+        parent = int(row["parentItemID"])
+        data = fields.get(parent, {})
+        # 知网/万方抓来的标题带网站后缀，先去干净再入库
+        title = _clean_zotero_title(data.get("title") or "")
+        date = (data.get("date") or "").strip()
+        found = _YEAR_RE.search(date)
+        result[key] = {
+            "title": title,
+            "authors": "; ".join(creators.get(parent, [])[:8]),
+            "year": int(found.group(0)) if found else None,
+            "title_zh": title if title and _has_cjk(title) else "",
+        }
+    logger.info("Zotero 元数据：读到 %d 个条目", len(result))
+    return result
 
 
 def import_from_zotero(library: Library, data_dir: Path | None = None) -> ZoteroReport:
@@ -134,12 +274,15 @@ def import_from_zotero(library: Library, data_dir: Path | None = None) -> Zotero
     if not pdfs:
         return report
 
+    # 优先用 Zotero 库里的真实元数据（含用户已改好的中文标题），失败才退回文件名
+    meta_map = load_zotero_metadata(target)
     rows = []
     for pdf in pdfs:
-        meta = parse_metadata(pdf)
+        meta = _merge_meta(parse_metadata(pdf), meta_map.get(pdf.parent.name))
         rows.append(
             {
                 "title": meta["title"],
+                "title_zh": meta["title_zh"],
                 "authors": meta["authors"],
                 "year": meta["year"],
                 "source_name": pdf.name,
@@ -259,6 +402,53 @@ def relink_missing_sources(
     if relinked:
         logger.info("重新关联源文件：%d 篇", relinked)
     return relinked
+
+
+def backfill_metadata(library: Library, data_dir: Path | None = None) -> int:
+    """给已登记的文档补书目信息（含 Zotero 里已存在的中文标题）。
+
+    import_once 只跑一次，历史记录永远拿不到元数据；启动时调用本函数补齐。
+    标题会被重新拆成「标题 / 作者 / 年份」，所以书架不再显示
+    「作者 等 - 2007 - 标题」这种整串文件名。
+    """
+    target = data_dir or find_data_dir()
+    if target is None:
+        return 0
+    # 拿不到 Zotero 库（Zotero 没开过 / 结构变了）也要继续：文件名本身就能拆出
+    # 「作者 - 年份 - 标题」，这比书架显示整串文件名好得多。
+    meta_map = load_zotero_metadata(target)
+    storage = target / "storage"
+    rows = library.conn.execute(
+        "SELECT id, source_path, title, title_zh FROM documents"
+        " WHERE deleted_at IS NULL AND source_path <> ''"
+    ).fetchall()
+    updated = 0
+    for row in rows:
+        path = Path(str(row["source_path"]))
+        parsed = parse_metadata(path)
+        try:
+            under_storage = True
+            path.relative_to(storage)
+        except ValueError:
+            under_storage = False
+        extra = meta_map.get(path.parent.name) if under_storage else None
+        meta = _merge_meta(parsed, extra)
+        existing_zh = str(row["title_zh"] or "")
+        title_zh = existing_zh or meta["title_zh"] or None
+        changed = library.documents.update_bibliographic(
+            int(row["id"]),
+            # 只有「标题仍然是原始文件名」时才替换，避免覆盖迁移过来的中文标题
+            title=meta["title"] if str(row["title"] or "") == path.stem else None,
+            authors=meta["authors"] or None,
+            year=meta["year"] or None,
+            title_zh=title_zh,
+            title_zh_source="zotero" if (extra and meta["title_zh"]) else "filename",
+        )
+        if changed:
+            updated += 1
+    if updated:
+        logger.info("补全书目信息：%d 篇", updated)
+    return updated
 
 
 def import_once(library: Library) -> ZoteroReport | None:

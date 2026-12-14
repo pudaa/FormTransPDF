@@ -218,6 +218,8 @@ class DocumentRepository:
                     id=0,
                     uid=uid,
                     title=str(row.get("title") or "（未命名）"),
+                    title_zh=str(row.get("title_zh") or ""),
+                    title_zh_source="zotero" if row.get("title_zh") else "",
                     authors=str(row.get("authors") or ""),
                     year=row.get("year"),
                     source_name=str(row.get("source_name") or ""),
@@ -233,14 +235,15 @@ class DocumentRepository:
                 cur = conn.execute(
                     """
                     INSERT INTO documents(
-                        uid, title, authors, year, source_name, source_path,
-                        source_missing, content_hash, bytes_hash, page_count,
-                        status, created_at, updated_at
-                    ) VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?)
+                        uid, title, title_zh, title_zh_source, authors, year,
+                        source_name, source_path, source_missing, content_hash,
+                        bytes_hash, page_count, status, created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,?,?,0,?,?,?,?,?,?)
                     """,
-                    (doc.uid, doc.title, doc.authors, doc.year, doc.source_name,
-                     doc.source_path, doc.content_hash, doc.bytes_hash,
-                     doc.page_count, doc.status, doc.created_at, doc.updated_at),
+                    (doc.uid, doc.title, doc.title_zh, doc.title_zh_source,
+                     doc.authors, doc.year, doc.source_name, doc.source_path,
+                     doc.content_hash, doc.bytes_hash, doc.page_count,
+                     doc.status, doc.created_at, doc.updated_at),
                 )
                 doc.id = int(cur.lastrowid or 0)
                 created.append(doc)
@@ -366,6 +369,52 @@ class DocumentRepository:
                 "UPDATE documents SET status = ?, updated_at = ? WHERE id = ?",
                 (status, _now(), doc_id),
             )
+
+    def set_title_zh(self, doc_id: int, text: str, source: str = "engine") -> None:
+        """写入标题译文（空文本表示清除）。source: zotero | engine | manual。"""
+        text = (text or "").strip()
+        with transaction(self._lib.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET title_zh=?, title_zh_source=?, updated_at=?"
+                " WHERE id=?",
+                (text, (source or "engine") if text else "", _now(), int(doc_id)),
+            )
+
+    def update_bibliographic(
+        self,
+        doc_id: int,
+        *,
+        title: str | None = None,
+        authors: str | None = None,
+        year: int | None = None,
+        title_zh: str | None = None,
+        title_zh_source: str = "zotero",
+    ) -> bool:
+        """补全书目信息（Zotero 元数据 / 文件名解析）。None 表示不改该字段。"""
+        doc = self.get(doc_id)
+        if doc is None:
+            return False
+        new_title = doc.title if title is None else (title.strip() or doc.title)
+        new_authors = doc.authors if authors is None else authors.strip()
+        new_year = doc.year if year is None else year
+        new_zh = doc.title_zh if title_zh is None else title_zh.strip()
+        new_src = doc.title_zh_source if title_zh is None else (
+            title_zh_source if new_zh else ""
+        )
+        if (
+            new_title == doc.title
+            and new_authors == doc.authors
+            and new_year == doc.year
+            and new_zh == doc.title_zh
+        ):
+            return False
+        with transaction(self._lib.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET title=?, authors=?, year=?, title_zh=?,"
+                " title_zh_source=?, updated_at=? WHERE id=?",
+                (new_title, new_authors, new_year, new_zh, new_src, _now(), int(doc_id)),
+            )
+        return True
 
     def set_starred(self, doc_id: int, starred: bool) -> None:
         with transaction(self._lib.conn) as conn:

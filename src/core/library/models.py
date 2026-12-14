@@ -22,6 +22,8 @@ class Document:
     id: int
     uid: str
     title: str
+    title_zh: str = ""            # 标题译文（书架小字行）
+    title_zh_source: str = ""     # zotero | engine | manual
     authors: str = ""
     year: int | None = None
     source_name: str = ""
@@ -53,6 +55,8 @@ class Document:
             id=int(data["id"]),
             uid=str(data["uid"]),
             title=str(data["title"]),
+            title_zh=str(data.get("title_zh") or ""),
+            title_zh_source=str(data.get("title_zh_source") or ""),
             authors=str(data["authors"]),
             year=data["year"],
             source_name=str(data["source_name"]),

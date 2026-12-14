@@ -18,7 +18,7 @@ from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DB_FILENAME = "library.db"
 DOCUMENTS_DIRNAME = "documents"
 TRASH_DIRNAME = ".trash"
@@ -113,7 +113,16 @@ _SCHEMA_V1: tuple[str, ...] = (
     "CREATE TABLE IF NOT EXISTS app_settings(key TEXT PRIMARY KEY, value TEXT NOT NULL DEFAULT '')",
 )
 
-_MIGRATIONS = {1: _SCHEMA_V1}
+# ── v2：标题译文 ─────────────────────────────────────────────────────
+# title_zh：论文标题的译文（书架用淡色小字展示）；
+# title_zh_source：来源标记 zotero（复用 Zotero 元数据）/ engine（引擎翻译）/ manual。
+# 有了来源标记，才能在换引擎后判断哪些标题值得重译。
+_SCHEMA_V2: tuple[str, ...] = (
+    "ALTER TABLE documents ADD COLUMN title_zh TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE documents ADD COLUMN title_zh_source TEXT NOT NULL DEFAULT ''",
+)
+
+_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _SCHEMA_V1, 2: _SCHEMA_V2}
 
 
 # ── 连接与初始化 ─────────────────────────────────────────────────────────
@@ -145,11 +154,14 @@ def initialize(conn: sqlite3.Connection) -> int:
     if current == SCHEMA_VERSION:
         return current
 
+    # 逐级升级：空库从 v0 依次跑到最新版，老库只补缺失的那几级。
+    # 旧实现只执行「最新版」的语句，一旦有 v2 的 ALTER 就会在空库上炸掉。
     with transaction(conn):
-        for stmt in _MIGRATIONS[SCHEMA_VERSION]:
-            conn.execute(stmt)
+        for version in range(current + 1, SCHEMA_VERSION + 1):
+            for stmt in _MIGRATIONS[version]:
+                conn.execute(stmt)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-    logger.info("文档库已初始化为 schema v%d", SCHEMA_VERSION)
+    logger.info("文档库 schema：v%d -> v%d", current, SCHEMA_VERSION)
     return SCHEMA_VERSION
 
 
@@ -186,6 +198,7 @@ class Library:
         self._documents = None
         self._translations = None
         self._session = None
+        self._tasks = None
 
     # ── 访问器 ─────────────────────────────────────────────
     @property
@@ -225,6 +238,14 @@ class Library:
 
             self._session = SessionRepository(self)
         return self._session
+
+    @property
+    def tasks(self):
+        if self._tasks is None:
+            from .tasks import TaskRepository
+
+            self._tasks = TaskRepository(self)
+        return self._tasks
 
     def count_translated_documents(self) -> int:
         """有译文的文档数 —— 全应用唯一口径。

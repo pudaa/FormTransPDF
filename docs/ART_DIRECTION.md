@@ -352,7 +352,7 @@ Qt 实现：`QGraphicsDropShadowEffect`（`components/_base.make_shadow`），QS
 
 | 属性 | 单行（紧凑） | 双行（默认） | 带封面 |
 |---|---|---|---|
-| 高度 | 32 | 44 | 56 |
+| 高度 | 32 | 44 | 72 |
 | 横向内距 | `SPACE_MD` 12 | `SPACE_MD` 12 | `SPACE_MD` 12 |
 | 纵向内距 | 0 | 0 | `SPACE_XS` 4 |
 | 主键（书名） | `TYPE_BODY_LG` / 500 / `text_primary` | 同左，**左缘 x=12 起** | 同左，封面右侧 12 |
@@ -365,8 +365,13 @@ Qt 实现：`QGraphicsDropShadowEffect`（`components/_base.make_shadow`），QS
 | 行选中 | `accent_soft` 底 + 左缘 2px `accent` | 同左 | 同左 |
 | 行分隔 | 底边 1px `divider`（最后一行无） | 同左 | 同左 |
 
-> **与在建实现的差异（已知）**：`src/ui/widgets/library_panel.py` 当前 `ROW_HEIGHT = 54`（delegate 自绘）。规范取 `ROW_HEIGHT_LG = 56`，二者差 2px。
-> 迁移时**二选一**：改为 56，或把 `ROW_HEIGHT_LG` 定稿为 54；**不得出现第三个数**。`ROW_HEIGHT = 44` 仅用于无封面的紧凑行。
+> **定稿（2026-12-14 二轮）**：书架行高统一为 `ROW_HEIGHT_SHELF = 72`
+> （= 上下内距各 8 + 封面 56），`library_panel.py` 以它为唯一来源，不得出现第二个数。
+> 内容框最大宽 `CONTENT_MAX_WIDTH = 1120`：页头 / 筛选条 / 列表行共用同一栏并居中，
+> 避免书名横跨整屏（原话：「书架全是文字，看着很累很紧凑，每一行都太宽了」）。
+> 行内三行：书名 `TYPE_BODY_LG`/500 + 标题译文 `TYPE_META`/400（淡色，为空不占位）+
+> 元信息 `TYPE_META`/`text_secondary`（作者 · 年份 · 页数）。三行顶端对齐，保证 449 行书名左缘同一 y。
+> `ROW_HEIGHT = 44` 仅用于无封面的紧凑行，`ROW_HEIGHT_LG = 56` 保留给其它列表。
 
 **F 型要点**：书名是第三笔（左缘纵向滑读）的锚点，**必须左对齐且首字对齐**；进度条不得侵占书名起始 x。
 
@@ -572,7 +577,8 @@ Qt 实现：`QGraphicsDropShadowEffect`（`components/_base.make_shadow`），QS
 | `SPACE_HUGE` | 64 | 空状态留白、设置页大间距 |
 | `ROW_HEIGHT_SM` | 32 | 设置项、侧栏导航行、标签页内行 |
 | `ROW_HEIGHT` | 44 | 书架单行、双行紧凑 |
-| `ROW_HEIGHT_LG` | 56 | 带封面的书架行 |
+| `ROW_HEIGHT_LG` | 56 | 带封面的书架行（两行文字） |
+| `ROW_HEIGHT_SHELF` **新增** | 72 | 书架定稿行高（封面 + 书名/译文/元信息三行） |
 | `TRACKING_DISPLAY` | -0.2 | 大标题字距（px） |
 | `TRACKING_LABEL` | 0.4 | 眉标/徽标字距（px） |
 | `MOTION_FAST` | 120 | hover 出/入 |
