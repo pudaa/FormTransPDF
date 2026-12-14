@@ -34,14 +34,21 @@ def is_frozen() -> bool:
     return bool(getattr(sys, "frozen", False) or hasattr(sys, "__compiled__"))
 
 
-def app_data_dir() -> Path:
-    """应用数据根目录（打包模式）。
+DATA_DIR_ENV = "FORMTRANS_DATA_DIR"
 
-    开发模式返回项目根目录，避免污染用户目录。
+
+def app_data_dir() -> Path:
+    """应用数据根目录。
+
+    优先级：FORMTRANS_DATA_DIR 环境变量 > %LOCALAPPDATA%/FormTransPDF。
+
+    开发态与打包态**共用同一目录**：调试运行时必须能看到真实书架，
+    否则同一台机器上并存两个库，"书架为空"会变成常态（本机就踩过）。
+    测试通过 FORMTRANS_DATA_DIR 指向临时目录做隔离。
     """
-    if not is_frozen():
-        # src/core/paths.py → 上三级即项目根
-        return Path(__file__).resolve().parents[2]
+    override = (os.environ.get(DATA_DIR_ENV) or "").strip()
+    if override:
+        return Path(override)
 
     local = (os.environ.get("LOCALAPPDATA") or "").strip()
     base = Path(local) if local else Path.home() / "AppData" / "Local"
@@ -50,10 +57,7 @@ def app_data_dir() -> Path:
 
 def output_dir() -> Path:
     """翻译产物 / 历史记录目录。"""
-    if is_frozen():
-        d = app_data_dir() / "output"
-    else:
-        d = app_data_dir() / "output"
+    d = app_data_dir() / "output"
     d.mkdir(parents=True, exist_ok=True)
     return d
 

@@ -4,14 +4,27 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import src.core.paths as paths
 
 
-def test_dev_mode_returns_project_root(monkeypatch):
+@pytest.fixture(autouse=True)
+def _raw_paths(monkeypatch):
+    """本文件的用例要看真实规则：去掉会话级隔离用的环境变量。"""
+    monkeypatch.delenv(paths.DATA_DIR_ENV, raising=False)
+
+
+def test_dev_mode_uses_localappdata(monkeypatch, tmp_path):
+    """开发态与打包态共用用户数据目录：调试运行才能看到真实书架。"""
     monkeypatch.setattr(paths, "is_frozen", lambda: False)
-    root = paths.app_data_dir()
-    assert (root / "src").is_dir()          # 项目根特征
-    assert root == Path(paths.__file__).resolve().parents[2]
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "Local"))
+    assert paths.app_data_dir() == tmp_path / "Local" / "FormTransPDF"
+
+
+def test_env_override_wins(monkeypatch, tmp_path):
+    monkeypatch.setenv(paths.DATA_DIR_ENV, str(tmp_path / "custom"))
+    assert paths.app_data_dir() == tmp_path / "custom"
 
 
 def test_frozen_uses_localappdata(tmp_path, monkeypatch):

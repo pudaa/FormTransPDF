@@ -13,6 +13,7 @@ import secrets
 import shutil
 import time
 from pathlib import Path
+from collections.abc import Iterable
 from typing import Callable
 
 from .db import Library, transaction
@@ -89,6 +90,18 @@ class DocumentRepository:
         existing = self.find_by_hash(content_hash, bytes_hash)
         if existing is not None:
             return existing, False
+
+        # 路径兜底：Zotero/批量登记过的文档没有指纹，此时按路径认领并补指纹。
+        # 批量导入存的是 glob 出来的原始绝对路径，打开时用 resolve 后的路径，
+        # 两者可能差在大小写/短名，所以要双查。
+        by_path = (
+            self.find_by_source_path(str(path.resolve()))
+            or self.find_by_source_path(str(path))
+        )
+        if by_path is not None:
+            page_count = (page_count_fn or _default_page_count)(path)
+            self._fill_fingerprint(by_path, content_hash, bytes_hash, path, page_count)
+            return self.get(by_path.id) or by_path, False
 
         page_count = (page_count_fn or _default_page_count)(path)
         ts = _now()
@@ -169,6 +182,90 @@ class DocumentRepository:
         self.write_snapshot(doc)
         return doc, True
 
+    def find_by_source_path(self, source_path: str) -> Document | None:
+        """按源文件路径查重 —— Zotero 批量登记的文档还没有指纹，只能靠路径。"""
+        if not source_path:
+            return None
+        row = self._lib.conn.execute(
+            "SELECT * FROM documents WHERE deleted_at IS NULL AND source_path = ?",
+            (source_path,),
+        ).fetchone()
+        return Document.from_row(row) if row else None
+
+    def add_references_bulk(self, rows: Iterable[dict]) -> tuple[int, int]:
+        """批量登记引用（单事务），返回 (新增数, 已存在跳过数)。
+
+        Zotero 这类成百上千篇的导入如果逐条提交事务，会被 fsync 拖到几十秒。
+        """
+        existing = {
+            str(r["source_path"])
+            for r in self._lib.conn.execute(
+                "SELECT source_path FROM documents WHERE deleted_at IS NULL"
+            )
+        }
+        created: list[Document] = []
+        skipped = 0
+        ts = _now()
+        with transaction(self._lib.conn) as conn:
+            for row in rows:
+                raw_path = row.get("source_path") or ""
+                source_path = str(Path(raw_path).resolve()) if raw_path else ""
+                if source_path and source_path in existing:
+                    skipped += 1
+                    continue
+                uid = self._new_uid()
+                doc = Document(
+                    id=0,
+                    uid=uid,
+                    title=str(row.get("title") or "（未命名）"),
+                    authors=str(row.get("authors") or ""),
+                    year=row.get("year"),
+                    source_name=str(row.get("source_name") or ""),
+                    source_path=source_path,
+                    source_missing=False,
+                    content_hash=str(row.get("content_hash") or ""),
+                    bytes_hash=str(row.get("bytes_hash") or ""),
+                    page_count=int(row.get("page_count") or 0),
+                    status=str(row.get("status") or STATUS_NONE),
+                    created_at=ts,
+                    updated_at=ts,
+                )
+                cur = conn.execute(
+                    """
+                    INSERT INTO documents(
+                        uid, title, authors, year, source_name, source_path,
+                        source_missing, content_hash, bytes_hash, page_count,
+                        status, created_at, updated_at
+                    ) VALUES(?,?,?,?,?,?,0,?,?,?,?,?,?)
+                    """,
+                    (doc.uid, doc.title, doc.authors, doc.year, doc.source_name,
+                     doc.source_path, doc.content_hash, doc.bytes_hash,
+                     doc.page_count, doc.status, doc.created_at, doc.updated_at),
+                )
+                doc.id = int(cur.lastrowid or 0)
+                created.append(doc)
+                if source_path:
+                    existing.add(source_path)
+        for doc in created:
+            self.write_snapshot(doc)
+        return len(created), skipped
+
+    def _fill_fingerprint(
+        self, doc: Document, content_hash: str, bytes_hash: str, path: Path,
+        page_count: int = 0,
+    ) -> None:
+        """给已存在（但缺指纹）的文档补上指纹、页数与源文件名。"""
+        with transaction(self._lib.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET content_hash = ?, bytes_hash = ?, page_count = ?,"
+                " source_name = ?, updated_at = ? WHERE id = ?",
+                (content_hash, bytes_hash, int(page_count) or doc.page_count,
+                 path.name, _now(), doc.id),
+            )
+        refreshed = self.get(doc.id)
+        if refreshed is not None:
+            self.write_snapshot(refreshed)
+
     # ── 查询 ────────────────────────────────────────────────
 
     def get(self, doc_id: int, *, include_deleted: bool = False) -> Document | None:
@@ -231,11 +328,20 @@ class DocumentRepository:
             where.append("starred = ?")
             params.append(int(starred))
 
+        # 默认排序的分层："最近在读" > "已译但没读" > "未译"，
+        # 否则批量导入（Zotero 几百篇）会把已译的文档压到列表底部。
         order = {
-            "recent": "COALESCE(last_read_at, updated_at) DESC, id DESC",
+            "recent": (
+                "COALESCE(last_read_at, 0) DESC, (status = 'done') DESC,"
+                " updated_at DESC, id DESC"
+            ),
             "added": "created_at DESC, id DESC",
             "title": "title COLLATE NOCASE ASC",
-        }.get(sort, "COALESCE(last_read_at, updated_at) DESC, id DESC")
+        }.get(
+            sort,
+            "COALESCE(last_read_at, 0) DESC, (status = 'done') DESC,"
+            " updated_at DESC, id DESC",
+        )
 
         sql = "SELECT * FROM documents"
         if where:

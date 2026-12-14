@@ -21,6 +21,7 @@ from .models import (
     Translation,
 )
 from .rebuild import rebuild_from_disk
+from .zotero import ZoteroReport, find_data_dir, import_from_zotero, import_once
 from .session import OpenTab, SessionRepository
 from .translations import TranslationRepository
 
@@ -46,6 +47,10 @@ __all__ = [
     "migrate_once",
     "initialize",
     "open_library",
+    "ZoteroReport",
+    "find_data_dir",
+    "import_from_zotero",
+    "import_once",
     "rebuild_from_disk",
 ]
 

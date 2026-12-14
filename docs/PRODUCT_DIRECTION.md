@@ -451,7 +451,10 @@ src/
 | 修数据陷阱 | 迁移由「复制」改为「搬移 + 整目录归档为 `legacy_imported/`」，并加一次性标记，杜绝已删记录"复活"；日志目录迁入应用数据目录 |
 | 测试 | 新增 `tests/test_paths.py` 5 项、`tests/test_config_store.py` 7 项 |
 
-### Phase 1 — 文档库（2~3 天，核心）
+### Phase 1 — 文档库（2~3 天，核心）✅ 已完成 2026-12-13
+
+> 结果：**164 passed**（新增 45 项）；真实旧数据已迁移 —— output/ 101 个平铺文件
+> → 39 篇文档（25 组缺 sidecar 标「待补全指纹」）；书架替换历史面板，落叶 647 行旧代码。
 
 | 项 | 内容 |
 |---|---|
@@ -461,6 +464,22 @@ src/
 | 替换 HistoryPanel | 侧栏历史 → 读 DB；删掉目录扫描代码 |
 
 **验收**：重启后文档仍在；同一 PDF 译两次 = 一条文档两条译文；删除进回收站可恢复；`library.db` 删掉后能从 `info.json` 重建。
+
+**实际完成内容**
+
+| 项 | 结果 |
+|---|---|
+| `core/library/` | db（schema/WAL/user_version/事务）、models、documents、translations、session、migrate、rebuild 七个模块，全部无 Qt 依赖 |
+| 写入路径 | 打开 PDF 即入库（引用模式 + 内容指纹去重）；译文输出到 `library/<uid>/`；完成后登记 `translations` 并把文档状态置 done；**不再写旧 sidecar** |
+| 书架 | `LibraryPanel` 取代 `HistoryPanel`（647 行删除）：搜索标题/作者、状态筛选、双击打开、右键移入回收站、标题省略 + hover 全名 |
+| 打开流程 | 有译文进译文视图、无译文进原文视图；回到上次阅读页；源文件缺失时只开译文 |
+| 删除保护 | 先 `release_sessions` 再软删（Windows 文件句柄），并关闭引用该文档的标签页 |
+| 一次性迁移 | `migrate.migrate_once()` + `app_meta` 标记；**只在打包态自动执行**，开发态不碰项目根 output/ |
+| 真实数据 | 39 篇入库、101 个文件搬入 `library/<uid>/`、rough_cache 归位；验证：39 行书架、打开/复用/软删/恢复全部正常 |
+
+**踩到的坑（已修）**：测试里实例化真实 `MainWindow` 会打开开发态文档库并触发迁移，
+把项目 `output/` 搬进仓库根 `library/` 并误提交。修法：`MainWindow(library=...)` 支持注入 +
+测试 fixture 隔离数据目录 + 迁移只在 `is_frozen()` 时执行 + `.gitignore` 忽略 `library/`。
 
 ### Phase 2 — 壳重建（3~4 天，可见变化最大）
 

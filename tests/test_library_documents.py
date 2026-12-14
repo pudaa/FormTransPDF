@@ -113,6 +113,16 @@ def test_reading_progress_and_recent_sort(repo, tmp_path):
     assert repo.list()[1].id == b.id
 
 
+def test_translated_docs_sort_before_untranslated(repo, tmp_path):
+    """批量导入未译论文后，已译文档不应被压到列表底部。"""
+    a, _ = repo.import_file(_make_pdf(tmp_path, "a.pdf"), fingerprint_fn=_fp("ha"), page_count_fn=lambda p: 1)
+    b, _ = repo.import_file(_make_pdf(tmp_path, "b.pdf"), fingerprint_fn=_fp("hb"), page_count_fn=lambda p: 1)
+    repo.set_status(a.id, STATUS_DONE)
+
+    ids = [d.id for d in repo.list()]
+    assert ids.index(a.id) < ids.index(b.id)
+
+
 def test_set_status_rejects_unknown(repo, tmp_path):
     doc, _ = repo.import_file(_make_pdf(tmp_path), fingerprint_fn=_fp("h"), page_count_fn=lambda p: 1)
     with pytest.raises(ValueError):

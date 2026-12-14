@@ -47,6 +47,7 @@ from PySide6.QtWidgets import (
 
 from src.core.library import open_library
 from src.core.library.migrate import migrate_once
+from src.core.library.zotero import import_once as import_zotero_once
 from src.core.paths import output_dir
 from src.ui.services.signals import TranslationSignals
 from src.core.translation.engine import TranslationEngine
@@ -169,6 +170,7 @@ class MainWindow(
         self._setup_window_chrome()
         self._connect_signals()
         self._migrate_legacy_history()  # 旧版平铺输出一次性入库（幂等）
+        self._import_zotero()           # 首次启动把 Zotero 库登记进书架
         self._history.refresh()
         self.setAcceptDrops(True)
         self._start_engine_load()
@@ -1346,6 +1348,21 @@ class MainWindow(
             self._history.refresh()
         except Exception:
             logger.exception("旧历史迁移失败（不影响启动）")
+
+    def _import_zotero(self) -> None:
+        """首次启动把 Zotero 里的 PDF 登记进书架（引用模式，不复制、不算指纹）。
+
+        用户没有 Zotero 时静默跳过；测试通过 FORMTRANS_DISABLE_ZOTERO 关闭。
+        """
+        try:
+            report = import_zotero_once(self._library)
+            if report is None:
+                return
+            logger.info("Zotero 导入：%s", report.summary())
+            if report.imported:
+                self._history.refresh()
+        except Exception:
+            logger.exception("Zotero 导入失败（不影响启动）")
 
     def _load_pdf(self, path: str) -> None:
         pdf_path = Path(path)
