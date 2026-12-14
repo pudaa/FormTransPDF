@@ -16,7 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFontMetrics
+from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
@@ -86,6 +86,7 @@ class _TabItem(QFrame):
         self._on_drag_start = on_drag_start
         self._press_pos = QPoint()
         self._drag_active = False
+        self._hovered = False
         self.setObjectName("dsDocTab")   # 配色在全局 QSS，激活态用动态属性 active
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
@@ -127,6 +128,35 @@ class _TabItem(QFrame):
         text_w = fm.horizontalAdvance(self._full_title)
         w = text_w + 8 + 4 + 16 + 2  # 左右边距 + 关闭钮 + spacing
         return max(DocumentTabBar.MIN_TAB_W, min(w, DocumentTabBar.MAX_TAB_W))
+
+    def enterEvent(self, event) -> None:
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, event) -> None:
+        """自绘标签底与选中下划线。
+
+        QScrollArea 里的 QFrame 背景在 QSS 动态属性下不稳定（实测不绘制），
+        而选中态是 F 型布局的重要锚点，必须确定可见；这里只填两块实心矩形，
+        配色仍全部取主题令牌（surface / accent / surface_hover）。
+        """
+        tp = theme_manager.palette
+        painter = QPainter(self)
+        active = bool(self.property("active"))
+        if active:
+            painter.fillRect(self.rect(), tp.surface)
+            painter.fillRect(
+                0, self.height() - 2, self.width(), 2, tp.accent
+            )
+        elif self._hovered:
+            painter.fillRect(self.rect(), tp.surface_hover)
+        painter.end()
 
     def refresh_close_icon(self) -> None:
         tp = theme_manager.palette
@@ -588,6 +618,10 @@ class DocumentTabBar(QWidget):
         """按激活状态切动态属性；配色在全局 QSS（dsDocTab），这里不写字面样式。"""
         for i, it in enumerate(self._items):
             set_flag(it, "active", i == self._active)
+            # 标签文字颜色来自「祖先属性选择器」，子控件必须重新 polish 才会重算
+            label = it._label
+            label.style().unpolish(label)
+            label.style().polish(label)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

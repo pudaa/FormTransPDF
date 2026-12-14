@@ -393,6 +393,7 @@ class MainWindow(
         # 任务中心浮层：默认隐藏，状态条任务按钮 / Ctrl+J 唤起
         self._task_panel = TaskPanel(central)
         self._task_panel.hide()
+        self._tasks_visible = False
 
         # ── 底部状态条：状态文字 + 翻译进度（原来挤在侧栏里）──
         root.addWidget(self._build_status_bar())
@@ -1265,6 +1266,8 @@ class MainWindow(
             self._history.refresh_theme()
         if getattr(self, "_settings_dialog", None) is not None:
             self._settings_dialog.refresh_theme()
+        if getattr(self, "_task_panel", None) is not None:
+            self._task_panel.refresh_theme()
 
     # ═══════════════════════════════════════════════════════════
     # 信号
@@ -1514,16 +1517,22 @@ class MainWindow(
     # ═══════════════════════════════════════════════════════════
 
     def _toggle_tasks(self) -> None:
-        """显示/隐藏任务中心浮层。"""
+        """显示/隐藏任务中心浮层。
+
+        用显式标记而不是 panel.isVisible()：窗口尚未显示时子控件 isVisible()
+        恒为 False，会让"切换"退化成"永远打开"。
+        """
         panel = getattr(self, "_task_panel", None)
         if panel is None:
             return
-        if panel.isVisible():
+        if getattr(self, "_tasks_visible", False):
             panel.hide()
+            self._tasks_visible = False
             return
         self._refresh_tasks()
         panel.adjustSize()
         panel.show()
+        self._tasks_visible = True
         self._position_task_panel()
 
     def _position_task_panel(self) -> None:
@@ -1588,6 +1597,26 @@ class MainWindow(
         self._translating_active = bool(active)
         self._sync_translate_btn()
 
+    def task_status_text(self) -> str:
+        """托盘状态行的唯一口径（翻译中 62% / 批量 2/5 / 空闲）。
+
+        托盘在窗口未提供本方法时会自行推导；提供后以本方法为准，
+        口径变更只改这一处。
+        """
+        if getattr(self, "_translating_active", False):
+            total = int(self._progress.maximum())
+            if total > 0:
+                pct = min(100, round(100 * int(self._progress.value()) / total))
+                if getattr(self, "_batch_active", False) and self._batch_total:
+                    done = self._batch_total - len(self._batch_queue)
+                    return f"翻译中 {pct}% · 批量 {done}/{self._batch_total}"
+                return f"翻译中 {pct}%"
+            return "翻译中"
+        if getattr(self, "_batch_active", False) and self._batch_total:
+            done = self._batch_total - len(self._batch_queue)
+            return f"批量翻译 {done}/{self._batch_total}"
+        return "空闲"
+
     def _sync_translate_btn(self) -> None:
         """工具栏「翻译」按钮可用态：有源文件可译，且不在翻译中。"""
         if not hasattr(self, "_translate_toolbar_btn"):
@@ -1608,6 +1637,13 @@ class MainWindow(
         if setter is not None:
             setter(mode)
         self._refresh_theme()
+
+    def _on_tray_close_changed(self) -> None:
+        """托盘开关变化：重新应用关窗语义（setQuitOnLastWindowClosed 同步）。"""
+        app = QApplication.instance()
+        apply_settings = getattr(app, "apply_tray_settings", None)
+        if apply_settings is not None:
+            apply_settings()
 
     # ═══════════════════════════════════════════════════════════
     # 批量翻译（书架多选 → 顺序排队，复用单篇翻译流程）
@@ -1709,6 +1745,9 @@ class MainWindow(
             self._settings_dialog.theme_requested.connect(self._on_theme_requested)
             self._settings_dialog.zotero_reimport_requested.connect(
                 self._on_zotero_reimport
+            )
+            self._settings_dialog.tray_close_changed.connect(
+                lambda _on: self._on_tray_close_changed()
             )
         self._settings_dialog.show()
         self._settings_dialog.raise_()
@@ -1869,7 +1908,7 @@ class MainWindow(
         super().resizeEvent(event)
         if self._minimap and self._minimap.isVisible():
             self._position_minimap()
-        if getattr(self, "_task_panel", None) is not None and self._task_panel.isVisible():
+        if getattr(self, "_tasks_visible", False):
             self._position_task_panel()
 
     # ═══════════════════════════════════════════════════════════

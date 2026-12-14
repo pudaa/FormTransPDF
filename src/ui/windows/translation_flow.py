@@ -259,6 +259,7 @@ class _TranslationFlowMixin:
     def _on_finished(self, event: TranslationEvent) -> None:
         self._progress.setValue(self._progress.maximum())
         self._settings.set_status(f"翻译完成 — 耗时 {event.elapsed_seconds:.1f}s")
+        self._notify_tray("翻译完成", f"耗时 {event.elapsed_seconds:.1f}s")
 
         self._dual_path = event.dual_pdf_path
         self._mono_path = event.mono_pdf_path
@@ -284,7 +285,15 @@ class _TranslationFlowMixin:
 
     def _on_error(self, event: TranslationEvent) -> None:
         self._settings.set_status(f"{event.message}", is_error=True)
+        self._notify_tray("翻译失败", event.message)
         QMessageBox.critical(self, "翻译错误", f"{event.message}\n\n{event.error_details}")
+
+    def _notify_tray(self, title: str, message: str) -> None:
+        """系统通知只用于自动事件；手动操作的结果留在应用内。"""
+        app = QApplication.instance()
+        tray = getattr(app, "tray", None)
+        if tray is not None:
+            tray.notify(title, message)
 
     def _on_download(self) -> None:
         """下载翻译结果：BabelDoc 结果优先；无 BabelDoc 结果但有粗糙翻译时导出译文文本。"""

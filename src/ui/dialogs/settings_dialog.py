@@ -329,6 +329,32 @@ class _ReadingPage(_Page):
         store.sync()
 
 
+class _TrayPage(_Page):
+    """托盘页：关窗语义（收进托盘 / 关闭即退出）。"""
+
+    close_to_tray_changed = Signal(bool)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._store = ConfigStore()
+
+        self._close_to_tray = QCheckBox("关闭窗口时最小化到托盘")
+        self._close_to_tray.setChecked(self._store.get_bool("close_to_tray"))
+        self._close_to_tray.toggled.connect(self._on_close_to_tray)
+
+        self.body.addWidget(form_group(
+            "窗口",
+            toggle_row(self._close_to_tray),
+        ))
+        self.body.addStretch(1)
+
+    def _on_close_to_tray(self, enabled: bool) -> None:
+        store = ConfigStore()
+        store.set("close_to_tray", bool(enabled))
+        store.sync()
+        self.close_to_tray_changed.emit(bool(enabled))
+
+
 class _AppearancePage(_Page):
     """外观页：亮/暗主题（立即生效，无需重启）。"""
 
@@ -565,6 +591,7 @@ class SettingsDialog(QDialog):
 
     theme_requested = Signal(str)
     zotero_reimport_requested = Signal()
+    tray_close_changed = Signal(bool)
 
     def __init__(
         self,
@@ -601,11 +628,16 @@ class SettingsDialog(QDialog):
         self._reading = _ReadingPage(self)
         self._appearance = _AppearancePage(self)
         self._appearance.theme_requested.connect(self.theme_requested)
+        self._tray_page = _TrayPage(self)
+        self._tray_page.close_to_tray_changed.connect(self.tray_close_changed)
         self._storage = _StoragePage(library, self)
         self._storage.zotero_reimport_requested.connect(self.zotero_reimport_requested)
 
+        # 设置里只放配置：面板自带的「选择 PDF / 翻译」动作条留在窗口状态条那边
+        panel.set_footer_visible(False)
         self._add_page("翻译引擎", panel)
         self._add_page("阅读", self._reading)
+        self._add_page("托盘", self._tray_page)
         self._add_page("外观", self._appearance)
         self._add_page("存储", self._storage)
 
@@ -670,6 +702,7 @@ class SettingsDialog(QDialog):
     def refresh_theme(self) -> None:
         self._apply_theme()
         self._appearance.sync_from_theme()
+        self._tray_page.refresh_theme()
         self._storage.refresh_theme()
         self._reading.refresh_theme()
         self._panel.refresh_theme()

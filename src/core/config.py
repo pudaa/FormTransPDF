@@ -30,6 +30,9 @@ DEFAULTS: dict[str, Any] = {
     # 阅读连续性
     "restore_session": True,       # 启动时恢复上次打开的标签
     "restore_page": True,          # 打开文档时回到上次页码
+    # 系统托盘（Phase 2.5）
+    "close_to_tray": True,         # 关窗 = 最小化到托盘（False 时关窗即退出）
+    "tray_message_timeout": 3000,  # 托盘气泡停留时长（毫秒）
 }
 
 # 旧键兼容：新键缺失时回退读取（只读不写）

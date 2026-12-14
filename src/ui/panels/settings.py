@@ -433,7 +433,12 @@ class SettingsPanel(QWidget):
         root.addStretch(1)
 
         # ── 页脚：状态 + 翻译动作 ──
-        root.addWidget(Divider("horizontal"))
+        # 包一层容器：设置窗口只放配置，不需要「选择 PDF / 翻译」这条动作条
+        self._footer_box = QWidget()
+        footer_root = QVBoxLayout(self._footer_box)
+        footer_root.setContentsMargins(0, 0, 0, 0)
+        footer_root.setSpacing(0)
+        footer_root.addWidget(Divider("horizontal"))
         footer = QHBoxLayout()
         footer.setContentsMargins(0, SPACE_XS, 0, 0)
         footer.setSpacing(SPACE_SM)
@@ -462,7 +467,8 @@ class SettingsPanel(QWidget):
         self._translate_btn.setEnabled(False)
         footer.addWidget(self._translate_btn, 0)
 
-        root.addLayout(footer)
+        footer_root.addLayout(footer)
+        root.addWidget(self._footer_box)
 
     # ═══════════════════════════════════════════════════════════
     # 持久化
@@ -519,6 +525,10 @@ class SettingsPanel(QWidget):
     # ═══════════════════════════════════════════════════════════
     # 公有接口
     # ═══════════════════════════════════════════════════════════
+
+    def set_footer_visible(self, visible: bool) -> None:
+        """显示/隐藏页脚动作条（设置窗口内不需要打开/翻译动作）。"""
+        self._footer_box.setVisible(visible)
 
     @property
     def select_btn(self) -> QPushButton:

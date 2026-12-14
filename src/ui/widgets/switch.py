@@ -118,10 +118,13 @@ class Switch(QWidget):
             0, 0, self.width() - 1, self.height() - 1, radius, radius
         )
 
-        # 滑块
+        # 滑块：白底；关态轨道很浅，必须给 1px 描边否则滑块看不见
         size = self._slider_size()
         y = (self.height() - size) / 2.0
-        painter.setPen(Qt.PenStyle.NoPen)
+        if self._checked:
+            painter.setPen(Qt.PenStyle.NoPen)
+        else:
+            painter.setPen(QPen(tp.outline_strong, HAIRLINE))
         painter.setBrush(_KNOB_COLOR)
         painter.drawEllipse(int(self._slider_position), int(y), size, size)
         painter.end()
