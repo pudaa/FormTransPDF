@@ -140,12 +140,54 @@ class TaxonomyRepository:
     # ── 查询 ────────────────────────────────────────────────
 
     def collection_counts(self) -> dict[int, int]:
-        return {
-            int(row["collection_id"]): int(row["n"])
-            for row in self._lib.conn.execute(
-                "SELECT collection_id, COUNT(*) AS n FROM collection_documents"
-                " GROUP BY collection_id"
+        """每个集合**含子集合**的文档数（按文档去重）。
+
+        不能把「父集合自己的计数 + 子集合计数」直接相加：同一篇论文可以同时挂在
+        父集合和子集合上（Zotero 允许），相加会重复计数 —— 侧栏显示 219 而列表
+        只列出 206 篇就是这么来的。这里用递归集合合并去重，口径与
+        documents.list(collection_id=...) 的递归 CTE 完全一致。
+        """
+        rows = list(
+            self._lib.conn.execute(
+                "SELECT id, zotero_id, parent_zotero_id FROM collections"
             )
+        )
+        id_of_zid = {int(r["zotero_id"]): int(r["id"]) for r in rows}
+        parent_of_zid = {
+            int(r["zotero_id"]): (
+                int(r["parent_zotero_id"])
+                if r["parent_zotero_id"] is not None
+                else None
+            )
+            for r in rows
+        }
+        children: dict[int | None, list[int]] = {}
+        for zid, parent in parent_of_zid.items():
+            children.setdefault(parent, []).append(zid)
+
+        docs_by_zid: dict[int, set[int]] = {}
+        for row in self._lib.conn.execute(
+            "SELECT c.zotero_id AS zid, cd.doc_id AS did"
+            " FROM collection_documents cd JOIN collections c ON c.id = cd.collection_id"
+        ):
+            docs_by_zid.setdefault(int(row["zid"]), set()).add(int(row["did"]))
+
+        memo: dict[int, frozenset[int]] = {}
+
+        def collect(zid: int) -> frozenset[int]:
+            cached = memo.get(zid)
+            if cached is not None:
+                return cached
+            acc: set[int] = set(docs_by_zid.get(zid, ()))
+            for child in children.get(zid, []):
+                acc |= collect(child)
+            result = frozenset(acc)
+            memo[zid] = result
+            return result
+
+        return {
+            id_of_zid[zid]: len(collect(zid))
+            for zid in id_of_zid
         }
 
     def facets(self) -> dict[str, Any]:
@@ -176,9 +218,10 @@ class TaxonomyRepository:
                 children.get(parent, []), key=lambda n: n["name"].lower()
             ):
                 kids = build(node["zotero_id"])
-                # 父集合显示「含子集合」的总数，否则点父节点会像空的
-                total = counts.get(node["id"], 0) + sum(k["count"] for k in kids)
-                out.append({**node, "count": total, "children": kids})
+                # 计数已按文档去重递归（与列表的递归查询同口径），不要再累加子集合
+                out.append(
+                    {**node, "count": counts.get(node["id"], 0), "children": kids}
+                )
             return out
 
         tree = build(None)
