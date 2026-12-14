@@ -180,6 +180,7 @@ class LibraryPanel(QWidget):
     """书架：读 documents 表，双击打开，右键移入回收站。"""
 
     result_selected = Signal(int)        # doc_id
+    selection_changed = Signal(int)      # 当前选中篇数（批量操作按钮的可用态）
     rough_selected = Signal(int)         # doc_id
     about_to_delete = Signal(int)        # doc_id（删除前先释放 viewer 句柄）
 
@@ -222,13 +223,19 @@ class LibraryPanel(QWidget):
         self._list = QListWidget()
         self._list.setObjectName("dsShelfList")
         self._list.setItemDelegate(_ShelfDelegate(self._list))
-        self._list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        # 支持 Ctrl/Shift 多选：批量翻译要用
+        self._list.setSelectionMode(
+            QAbstractItemView.SelectionMode.ExtendedSelection
+        )
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self._list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
         self._list.setUniformItemSizes(True)     # 行高固定 → 列表可做快速定位
         self._list.setStyleSheet("QListWidget#dsShelfList { border: none; }")
         self._list.itemDoubleClicked.connect(self._on_item_activated)
         self._list.customContextMenuRequested.connect(self._on_context_menu)
+        self._list.itemSelectionChanged.connect(
+            lambda: self.selection_changed.emit(len(self.selected_doc_ids()))
+        )
         root.addWidget(self._list, 1)
 
         self._empty = EmptyState(
@@ -281,6 +288,15 @@ class LibraryPanel(QWidget):
     def refresh_theme(self) -> None:
         refresh_theme_tree(self)
         self._list.viewport().update()
+
+    def selected_doc_ids(self) -> list[int]:
+        """当前选中的文档 id（可多选）。"""
+        ids: list[int] = []
+        for item in self._list.selectedItems():
+            doc_id = self._doc_id_at(item)
+            if doc_id:
+                ids.append(doc_id)
+        return ids
 
     def find_by_hash(self, content_hash: str, bytes_hash: str = "") -> LibraryEntry | None:
         """复用检测：按指纹找已登记文档，且必须真有译文产物。"""

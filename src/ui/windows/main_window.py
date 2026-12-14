@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from src.core.library import open_library
+from src.core.library import STATUS_DONE, open_library
 from src.core.library.migrate import migrate_once
 from src.core.library.zotero import import_once as import_zotero_once
 from src.core.library.zotero import relink_missing_sources
@@ -158,6 +158,10 @@ class MainWindow(
         self._signals = TranslationSignals()
         self._engine = TranslationEngine()
         self._pending_translate = False  # 引擎就绪后自动续跑
+        # 批量翻译队列（书架多选 → 顺序执行）
+        self._batch_queue: list[int] = []
+        self._batch_active = False
+        self._batch_total = 0
         self._engine_thread: threading.Thread | None = None
         self._engine_worker: _EngineLoader | None = None
         self._minimap: MinimapPanel | None = None  # 在 _build_ui 中创建
@@ -1291,6 +1295,17 @@ class MainWindow(
         self._open_btn.clicked.connect(self._on_select_file)
         self._translate_toolbar_btn.clicked.connect(self._on_translate)
         self._settings_btn.clicked.connect(self._open_settings_dialog)
+        # 书架页：多选批量翻译
+        try:
+            self._library_page.batch_requested.connect(
+                lambda: self._start_batch_translate(self._history.selected_doc_ids())
+            )
+            self._history.selection_changed.connect(
+                lambda count: self._library_page.set_batch_enabled(count > 0)
+            )
+        except Exception:  # noqa: BLE001 - 书架页缺失时不影响其它功能
+            logger.debug("批量翻译接线失败", exc_info=True)
+
         # 滚动空闲 1.2s 后记一次阅读位置（避免每次像素滚动都写库）
         try:
             self._viewer.verticalScrollBar().valueChanged.connect(
@@ -1537,6 +1552,64 @@ class MainWindow(
         if setter is not None:
             setter(mode)
         self._refresh_theme()
+
+    # ═══════════════════════════════════════════════════════════
+    # 批量翻译（书架多选 → 顺序排队，复用单篇翻译流程）
+    # ═══════════════════════════════════════════════════════════
+
+    def _start_batch_translate(self, doc_ids: list[int]) -> None:
+        """把选中文档里"有源文件且还没有译文"的排进队列。"""
+        if not doc_ids:
+            return
+        pending: list[int] = []
+        skipped = 0
+        done_ids = self._library.translations.doc_ids_with_output()
+        for doc_id in doc_ids:
+            doc = self._library.documents.get(doc_id)
+            if doc is None:
+                continue
+            has_source = bool(doc.source_path and Path(doc.source_path).is_file())
+            has_result = doc.status == STATUS_DONE or doc_id in done_ids
+            if has_source and not has_result:
+                pending.append(doc_id)
+            else:
+                skipped += 1
+        if not pending:
+            self._settings.set_status(
+                f"选中的 {len(doc_ids)} 篇都已有译文或缺少源文件，无需翻译"
+            )
+            return
+
+        self._batch_queue = list(pending)
+        self._batch_total = len(pending) + skipped
+        self._batch_active = True
+        self._settings.set_status(
+            f"批量翻译：{len(pending)} 篇排队" + (f"（跳过 {skipped} 篇）" if skipped else "")
+        )
+        self._advance_batch()
+
+    def _advance_batch(self) -> None:
+        """取队列下一篇：打开它并开始翻译。"""
+        queue = getattr(self, "_batch_queue", [])
+        if not queue:
+            self._batch_active = False
+            total = getattr(self, "_batch_total", 0)
+            self._settings.set_status(f"批量翻译完成 — 共处理 {total} 篇")
+            self._history.refresh()
+            self._refresh_library_caption()
+            return
+
+        doc_id = queue.pop(0)
+        remaining = len(queue)
+        self._open_document(doc_id)
+        self._go_reader()   # 批量执行时也停在阅读器页，能看到每篇的翻译进度
+        doc = self._library.documents.get(doc_id)
+        title = (doc.title if doc else "") or ""
+        self._settings.set_status(
+            f"批量翻译：{title[:40]}（剩 {remaining} 篇）"
+        )
+        Qt_single = __import__("PySide6.QtCore", fromlist=["QTimer"]).QTimer
+        Qt_single.singleShot(0, self._on_translate)
 
     def _on_zotero_reimport(self) -> None:
         """从 Zotero 重新导入（只补新文档，不重复登记）。"""

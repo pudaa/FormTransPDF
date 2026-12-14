@@ -62,12 +62,13 @@ class _TranslationFlowMixin:
             return
 
         # ── 复用检测：源文件指纹命中已有翻译结果 → 免翻译直接复用 ──
+        batch = bool(getattr(self, "_batch_active", False))
         reuse = None
         content_hash = getattr(self, "_current_pdf_hash", None)
         bytes_hash = getattr(self, "_current_pdf_bytes_hash", None)
         if content_hash or bytes_hash:
             reuse = self._history.find_by_hash(content_hash or "", bytes_hash or "")
-        if reuse is not None:
+        if reuse is not None and not batch:
             reply = QMessageBox.question(
                 self,
                 "检测到已有翻译结果",
@@ -96,7 +97,11 @@ class _TranslationFlowMixin:
 
         task = self._settings.build_task(str(self._current_pdf))
 
-        if task.api_key == "" and task.translator not in ("ollama", "xinference", "qwenmt"):
+        if (
+            not batch
+            and task.api_key == ""
+            and task.translator not in ("ollama", "xinference", "qwenmt")
+        ):
             reply = QMessageBox.question(
                 self, "缺少 API Key",
                 f"翻译服务「{task.translator}」需要 API Key。\n\n"
@@ -168,6 +173,11 @@ class _TranslationFlowMixin:
         finally:
             self._settings.set_translating(False)
             self._progress.setVisible(False)
+            # 批量翻译：一篇结束（成功或失败）就排下一篇，避免队列卡死
+            if getattr(self, "_batch_active", False):
+                from PySide6.QtCore import QTimer
+
+                QTimer.singleShot(0, self._advance_batch)
 
     def _record_translation(self, event: TranslationEvent) -> None:
         """把译文产物登记进文档库（替代旧版 sidecar 文件）。
