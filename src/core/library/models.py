@@ -28,6 +28,7 @@ class Document:
     doi: str = ""
     abstract_note: str = ""       # 摘要原文（面板截断显示）
     pages_range: str = ""         # 期刊页码范围，如 "1-18"
+    variant_count: int = 0        # 附带的译文/附件数量（0 = 只有原文）
     authors: str = ""
     year: int | None = None
     source_name: str = ""
@@ -65,6 +66,7 @@ class Document:
             doi=str(data.get("doi") or ""),
             abstract_note=str(data.get("abstract_note") or ""),
             pages_range=str(data.get("pages_range") or ""),
+            variant_count=int(data.get("variant_count") or 0),
             authors=str(data["authors"]),
             year=data["year"],
             source_name=str(data["source_name"]),

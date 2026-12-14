@@ -18,7 +18,7 @@ from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 DB_FILENAME = "library.db"
 DOCUMENTS_DIRNAME = "documents"
 TRASH_DIRNAME = ".trash"
@@ -158,11 +158,33 @@ _SCHEMA_V4: tuple[str, ...] = (
     "CREATE UNIQUE INDEX IF NOT EXISTS ix_tags_name ON tags(name)",
 )
 
+# ── v5：一个条目 = 一条文档，译文/附件作为「变体」挂在同一文档下 ──────
+# Zotero 是「父条目 + 子附件」模型：父条目存书目，子附件才是 PDF（原文一份、
+# 译文可能多份）。旧实现把每个 PDF 附件都拍平成独立文档，于是同一篇论文在书架上
+# 出现两三条（原文 / 【译文】 / 【译文2】），还能对译文再翻译 —— 查找更混乱。
+# v5 把附件收进变体表，书架上一条论文只占一行。
+_SCHEMA_V5: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS document_variants(
+        id INTEGER PRIMARY KEY,
+        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        kind TEXT NOT NULL DEFAULT 'translation',
+        label TEXT NOT NULL DEFAULT '',
+        path TEXT NOT NULL DEFAULT '',
+        zotero_key TEXT NOT NULL DEFAULT '',
+        created_at REAL NOT NULL DEFAULT 0
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_variant_doc ON document_variants(doc_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ix_variant_path ON document_variants(path)",
+)
+
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
     3: _SCHEMA_V3,
     4: _SCHEMA_V4,
+    5: _SCHEMA_V5,
 }
 
 

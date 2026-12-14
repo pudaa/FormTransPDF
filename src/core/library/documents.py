@@ -374,12 +374,66 @@ class DocumentRepository:
             " updated_at DESC, id DESC",
         )
 
-        sql = "SELECT * FROM documents"
+        # 带上变体数：书架据此判断「这条论文有没有译文」，不用二次查询
+        sql = (
+            "SELECT documents.*,"
+            " (SELECT COUNT(*) FROM document_variants v WHERE v.doc_id = documents.id)"
+            " AS variant_count FROM documents"
+        )
         if where:
             sql += " WHERE " + " AND ".join(where)
         sql += f" ORDER BY {order} LIMIT ? OFFSET ?"
         params += [int(limit), int(offset)]
         return [Document.from_row(r) for r in self._lib.conn.execute(sql, params)]
+
+    # ── 变体（一个条目下的译文 / 附件）──────────────────────
+
+    def add_variant(
+        self,
+        doc_id: int,
+        *,
+        kind: str = "translation",
+        label: str = "",
+        path: str,
+        zotero_key: str = "",
+    ) -> bool:
+        """给文档挂一个变体（译文 PDF 等）。同一路径只记一次。"""
+        if not path:
+            return False
+        with transaction(self._lib.conn) as conn:
+            cur = conn.execute(
+                "INSERT OR IGNORE INTO document_variants"
+                "(doc_id, kind, label, path, zotero_key, created_at)"
+                " VALUES(?,?,?,?,?,?)",
+                (int(doc_id), kind, label, path, zotero_key, _now()),
+            )
+            return cur.rowcount > 0
+
+    def list_variants(self, doc_id: int) -> list[dict]:
+        """该文档的所有变体（译文优先、按标签排序）。"""
+        return [
+            {
+                "id": int(row["id"]),
+                "kind": str(row["kind"]),
+                "label": str(row["label"]),
+                "path": str(row["path"]),
+                "zotero_key": str(row["zotero_key"]),
+            }
+            for row in self._lib.conn.execute(
+                "SELECT id, kind, label, path, zotero_key FROM document_variants"
+                " WHERE doc_id = ?"
+                " ORDER BY (kind = 'translation') DESC, label COLLATE NOCASE, id",
+                (int(doc_id),),
+            )
+        ]
+
+    def has_translation_variant(self, doc_id: int) -> bool:
+        row = self._lib.conn.execute(
+            "SELECT 1 FROM document_variants"
+            " WHERE doc_id = ? AND kind = 'translation' LIMIT 1",
+            (int(doc_id),),
+        ).fetchone()
+        return row is not None
 
     def count(self, *, include_deleted: bool = False) -> int:
         sql = "SELECT COUNT(*) FROM documents"
