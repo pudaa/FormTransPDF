@@ -137,12 +137,14 @@ class _TranslationFlowMixin:
             target=worker.run, name="engine-loader", daemon=True
         )
         self._settings.set_status("正在后台加载翻译引擎…")
+        self._set_engine_state("loading")
         self._engine_thread.start()
 
     def _on_engine_loaded(self) -> None:
         """翻译引擎加载完成：更新状态，若有挂起请求则自动开始翻译。"""
         logger.info("Translation engine ready")
-        self._settings.set_status("翻译引擎就绪 — 可以开始翻译")
+        self._settings.set_status("翻译引擎就绪")
+        self._set_engine_state("ready")
         if self._pending_translate:
             self._pending_translate = False
             self._on_translate()
@@ -151,6 +153,7 @@ class _TranslationFlowMixin:
         """翻译引擎加载失败：提示用户，翻译功能不可用。"""
         logger.error("Translation engine failed to load: %s", message)
         self._settings.set_status(f"翻译引擎加载失败：{message}", is_error=True)
+        self._set_engine_state("failed", message[:80])
 
     def _translate_output_dir(self) -> Path:
         """译文输出目录：已入库文档写自己的目录，未入库退化为旧 output/。"""
@@ -162,17 +165,23 @@ class _TranslationFlowMixin:
         return self._output_dir
 
     async def _run_translate(self, task: TranslationTask, output_dir: Path) -> None:
+        ok = True
+        error = ""
         try:
             async for event in self._engine.run(task, self._signals, output_dir=output_dir):
                 pass
         except EngineNotReadyError as exc:
+            ok, error = False, str(exc)
             self._settings.set_status(str(exc), is_error=True)
         except Exception as exc:
+            ok, error = False, str(exc)
             logger.exception("Translation failed")
             QMessageBox.critical(self, "翻译异常", str(exc))
         finally:
             self._settings.set_translating(False)
             self._progress.setVisible(False)
+            # 任务中心：记录本篇结果（失败进清单，不阻塞后续）
+            self._mark_batch_result(ok, error)
             # 批量翻译：一篇结束（成功或失败）就排下一篇，避免队列卡死
             if getattr(self, "_batch_active", False):
                 from PySide6.QtCore import QTimer

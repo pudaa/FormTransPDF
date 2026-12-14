@@ -1178,6 +1178,141 @@ QToolButton#dsToolbarBtn[role="primary"]:disabled {{
     border-color: transparent;
     color: {c.text_disabled.name()};
 }}
+
+/* ═══════════════════════════════════════════════════════════════
+   页面骨架（标题栏 / 标签行 / 状态条 / 画布）
+   业务页面只设 objectName，不写内联 QSS —— 主题切换时无需逐控件重刷
+   ═══════════════════════════════════════════════════════════════ */
+
+/* 窗口画布：最外层，比页面底色深一档（分层靠明度不靠投影） */
+QWidget#dsCanvas {{ background: {c.canvas.name()}; }}
+
+/* 标题栏（全宽第一笔）：底色同页面，底边 1px 强分隔（§6.3） */
+QWidget#dsTitleBar {{
+    background: {c.background.name()};
+    border-bottom: 1px solid {hair_strong.name()};
+}}
+/* 品牌字标：全项目仅此与启动页使用「金 + 衬线」签章 */
+QLabel#dsBrandLabel {{
+    color: {c.accent.name()};
+    background: transparent;
+    padding: 0 {SPACE_SM}px;
+}}
+/* 缩放比例：等宽只读数字，不做按钮 */
+QLabel#dsZoomLabel {{
+    color: {c.text_secondary.name()};
+    font-size: {TYPE_MICRO}pt;
+    background: transparent;
+}}
+
+/* 书架主体容器 */
+QWidget#dsShelfHost {{ background: {c.background.name()}; }}
+
+/* 阅读器次级条（标签行）：底边 1px 细线（§6.8 标签页） */
+QWidget#dsTabRow {{
+    background: {c.background.name()};
+    border-bottom: 1px solid {hair.name()};
+}}
+/* 页码：右 25% 只读统计区，等宽数字 */
+QLabel#dsPageIndicator {{
+    color: {c.text_secondary.name()};
+    font-size: {TYPE_MICRO}pt;
+    background: transparent;
+    padding-right: {SPACE_XS}px;
+}}
+
+/* 底部状态条：文字 + 进度，上边线由 Divider 组件绘制 */
+QWidget#dsStatusBar {{ background: {c.background.name()}; }}
+QLabel#dsStatusLabel {{
+    color: {c.text_secondary.name()};
+    font-size: {TYPE_META}pt;
+    background: transparent;
+}}
+QLabel#dsStatusError {{
+    color: {c.error.name()};
+    font-size: {TYPE_META}pt;
+    background: transparent;
+}}
+
+/* ── 文档标签页（§6.8）：选中 = surface 底 + 底边 2px accent（唯一允许的粗线）── */
+QFrame#dsDocTab {{
+    background: transparent;
+    border: none;
+    border-bottom: 2px solid transparent;
+    border-radius: 0;
+}}
+QFrame#dsDocTab:hover {{ background: {c.surface_hover.name()}; }}
+QFrame#dsDocTab[active="true"] {{
+    background: {c.surface.name()};
+    border-bottom: 2px solid {c.accent.name()};
+}}
+QLabel#dsDocTabLabel {{
+    background: transparent;
+    color: {c.text_secondary.name()};
+}}
+QFrame#dsDocTab[active="true"] QLabel#dsDocTabLabel {{
+    color: {c.text_primary.name()};
+    font-weight: {WEIGHT_MEDIUM};
+}}
+
+/* 标签溢出滚动按钮：图标来自图标库，不用字符符号 */
+QToolButton#dsTabScrollBtn {{
+    background: transparent;
+    border: none;
+    border-radius: {RADIUS_SM}px;
+    padding: 0;
+}}
+QToolButton#dsTabScrollBtn:hover {{ background: {c.surface_hover.name()}; }}
+QToolButton#dsTabScrollBtn:disabled {{ background: transparent; }}
+
+/* 标签关闭按钮：无边框 ghost，hover 才出浅底 */
+QPushButton#dsTabClose {{
+    background: transparent;
+    border: none;
+    border-radius: {RADIUS_SM}px;
+    padding: 0;
+}}
+QPushButton#dsTabClose:hover {{ background: {c.surface_hover.name()}; }}
+
+/* ── 任务中心浮层（任务抽屉）：浮层底 + 1px 强描边，投影由 effect 给 ── */
+QFrame#dsTaskPanel {{
+    background: {c.canvas.name()};
+    border: 1px solid {c.outline_strong.name()};
+    border-radius: {RADIUS_LG}px;
+}}
+QLabel#dsTaskTitle {{
+    font-size: {TYPE_SUBTITLE}pt;
+    font-weight: {WEIGHT_SEMIBOLD};
+    color: {c.text_primary.name()};
+    background: transparent;
+}}
+QLabel#dsTaskSubtitle {{
+    font-size: {TYPE_BODY_LG}pt;
+    font-weight: {WEIGHT_MEDIUM};
+    color: {c.text_secondary.name()};
+    background: transparent;
+}}
+QLabel#dsTaskMeta {{
+    font-size: {TYPE_META}pt;
+    color: {c.text_secondary.name()};
+    background: transparent;
+}}
+QLabel#dsTaskDoc {{
+    font-size: {TYPE_BODY_LG}pt;
+    font-weight: {WEIGHT_MEDIUM};
+    color: {c.text_primary.name()};
+    background: transparent;
+}}
+QLabel#dsTaskError {{
+    font-size: {TYPE_META}pt;
+    color: {c.error.name()};
+    background: transparent;
+}}
+QLabel#dsTaskEmpty {{
+    font-size: {TYPE_META}pt;
+    color: {c.text_disabled.name()};
+    background: transparent;
+}}
 """
 
 

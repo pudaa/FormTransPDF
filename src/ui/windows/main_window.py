@@ -30,7 +30,7 @@ from PySide6.QtCore import (
     QVariantAnimation,
     Signal,
 )
-from PySide6.QtGui import QDragEnterEvent, QDropEvent
+from PySide6.QtGui import QDragEnterEvent, QDropEvent, QFont, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QStackedWidget,
@@ -41,7 +41,6 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
-    QPushButton,
     QVBoxLayout,
     QWidget,
 )
@@ -59,8 +58,19 @@ from src.core.translation.records import (
     rough_translations_from_sidecar,
     save_rough_sidecar,
 )
-from src.ui.base.icon_factory import IconHoverFilter, accent_icon, svg_icon
-from src.ui.base.theme import ThemePalette, theme_manager, _contrast_text
+from src.ui.base.components import Divider, ToolbarButton
+from src.ui.base.theme import (
+    SPACE_LG,
+    SPACE_MD,
+    SPACE_SM,
+    SPACE_XS,
+    STATUSBAR_HEIGHT,
+    TOOLBAR_HEIGHT,
+    TYPE_MICRO,
+    ThemePalette,
+    create_mono_font,
+    theme_manager,
+)
 from src.ui.dialogs.quick_translate import QuickTranslateDialog
 from src.ui.panels.settings import SettingsPanel
 from src.ui.services.config_store import ConfigStore
@@ -75,6 +85,7 @@ from src.ui.widgets.document_tab_bar import DocumentTab, DocumentTabBar, _adjust
 from src.ui.widgets.drop_zone import DropZone
 from src.ui.widgets.library_panel import LibraryPanel
 from src.ui.widgets.minimap import MinimapPanel
+from src.ui.widgets.task_panel import TaskPanel
 from src.ui.widgets.switch import Switch
 
 logger = logging.getLogger(__name__)
@@ -162,6 +173,9 @@ class MainWindow(
         self._batch_queue: list[int] = []
         self._batch_active = False
         self._batch_total = 0
+        # 任务中心：批量队列的可视状态（第几篇 / 剩几篇 / 失败清单）
+        self._batch_items: list[dict] = []
+        self._batch_failures: list[dict] = []
         self._engine_thread: threading.Thread | None = None
         self._engine_worker: _EngineLoader | None = None
         self._minimap: MinimapPanel | None = None  # 在 _build_ui 中创建
@@ -171,8 +185,8 @@ class MainWindow(
         self._quick_translate_dialog: QuickTranslateDialog | None = None
         self._settings_dialog = None
         self._translating_active = False
-        self._icon_hovers: list = []  # IconHoverFilter 列表（主题切换时刷新）
-        self._theme_icon_filter: IconHoverFilter | None = None
+        # 工具栏 / 标签行的图标按钮：ToolbarButton 自管图标取色，主题切换时统一刷新
+        self._tool_buttons: list = []
 
         self._build_ui()
         self._setup_window_chrome()
@@ -181,6 +195,13 @@ class MainWindow(
         self._reading_timer = QTimer(self)
         self._reading_timer.setSingleShot(True)
         self._reading_timer.timeout.connect(self._save_reading_state)
+
+        # 页码标签：滚动时 120ms 防抖刷新（只读统计，不进阅读态持久化）
+        self._page_label_synced = False
+        self._page_timer = QTimer(self)
+        self._page_timer.setSingleShot(True)
+        self._page_timer.setInterval(120)
+        self._page_timer.timeout.connect(self._update_page_label)
 
         self._import_zotero()           # 首次启动把 Zotero 库登记进书架
         self._show_page(self.LIBRARY_PAGE)
@@ -328,8 +349,9 @@ class MainWindow(
         self._settings.setVisible(False)
 
         central = QWidget()
+        central.setObjectName("dsCanvas")   # 画布底色由全局 QSS 令牌决定
+        central.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setCentralWidget(central)
-        central.setStyleSheet(f"background-color: {tp.canvas.name()};")
 
         root = QVBoxLayout(central)
         root.setContentsMargins(0, 0, 0, 0)
@@ -345,8 +367,6 @@ class MainWindow(
 
         # 书架页：页头（标题/计数/导入）+ 书架主体
         self._sidebar = self._build_library_body()
-        self._sidebar_sep = QFrame()          # 旧侧栏分隔线（保留属性以兼容主题刷新）
-        self._sidebar_sep.setVisible(False)
         from src.ui.pages import LibraryPage, ReaderPage
 
         self._library_page = LibraryPage(self._sidebar)
@@ -370,8 +390,15 @@ class MainWindow(
         self._create_minimap()
         self._stack.addWidget(self._reader_page)
 
+        # 任务中心浮层：默认隐藏，状态条任务按钮 / Ctrl+J 唤起
+        self._task_panel = TaskPanel(central)
+        self._task_panel.hide()
+
         # ── 底部状态条：状态文字 + 翻译进度（原来挤在侧栏里）──
         root.addWidget(self._build_status_bar())
+
+        # 任务中心快捷键（抽屉式：随时唤起，不打断阅读）
+        QShortcut(QKeySequence("Ctrl+J"), self, activated=self._toggle_tasks)
 
     def _create_minimap(self) -> None:
         """为当前 viewer 创建缩略图导航面板（viewer 重建后必须重新创建）。"""
@@ -396,6 +423,7 @@ class MainWindow(
         was_synced = self._minimap_synced
         self._minimap = None
         self._minimap_synced = False
+        self._page_label_synced = False   # viewer 重建 → 滚动条是新的，页码需重新接线
         # 断开旧 viewer scrollbar 的视口同步连接：重建窗口期其 valueChanged
         # 仍会触发 _update_minimap_viewport（minimap 已置 None → 已防御，但断开更干净）
         if was_synced:
@@ -425,12 +453,9 @@ class MainWindow(
 
     def _build_library_body(self) -> QWidget:
         """书架主体：搜索 + 筛选 + 列表（原侧栏，现在占满整页宽度）。"""
-        tp = self._tp
         body = QWidget()
-        body.setObjectName("sidebar")  # 沿用旧 objectName：主题刷新逻辑无需改动
-        body.setStyleSheet(
-            f"QWidget#sidebar {{ background-color: {tp.background.name()}; }}"
-        )
+        body.setObjectName("dsShelfHost")   # 底色/分隔由全局 QSS 负责
+        body.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
 
         layout = QVBoxLayout(body)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -443,35 +468,41 @@ class MainWindow(
     # ── 顶栏 ─────────────────────────────────────────────────
 
     def _build_toolbar(self) -> QWidget:
-        tp = self._tp
+        """标题栏（全宽第一笔）：品牌签章 + 当前页工具 + 窗口控制。
+
+        按钮一律走 ToolbarButton（§6.6）：透明底、hover 浅底、checked 用
+        accent_muted；金只留给品牌字标与每页唯一主行动，不再给每个按钮画金边。
+        """
         bar = TitleBar(self)  # 标题栏：支持拖拽移动 / 双击最大化还原
-        bar.setFixedHeight(40)
+        bar.setObjectName("dsTitleBar")
+        bar.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        bar.setFixedHeight(TOOLBAR_HEIGHT)
         self._toolbar_widget = bar  # for theme refresh
 
         layout = QHBoxLayout(bar)
-        layout.setContentsMargins(8, 0, 8, 0)
-        layout.setSpacing(8)
+        layout.setContentsMargins(SPACE_SM, 0, SPACE_SM, 0)
+        layout.setSpacing(SPACE_XS)
 
         # 返回书架（仅在阅读器页显示）
-        self._nav_btn, _ = self._make_tool_icon_btn("shelf", "返回书架", width=38)
+        self._nav_btn = self._tool_button("shelf", "返回书架")
         self._nav_btn.setVisible(False)
         self._nav_btn.clicked.connect(self._go_library)
         self._toggle_btn = self._nav_btn   # 兼容旧引用
         layout.addWidget(self._nav_btn)
 
+        # 品牌字标：金 + 衬线 = 签章位（全项目仅此与启动页）
         brand = QLabel("FormTransPDF")
-        brand.setStyleSheet(
-            "font-family: 'Cormorant Garamond', 'Microsoft YaHei', serif;"
-            f"font-size: 16pt; font-weight: 600; color: {tp.accent.name()};"
-            "background: transparent; padding: 0 8px;"
-        )
+        brand.setObjectName("dsBrandLabel")
+        brand_font = QFont()
+        brand_font.setFamilies(["Cormorant Garamond", "Microsoft YaHei", "serif"])
+        brand_font.setPointSize(16)
+        brand_font.setWeight(QFont.Weight.DemiBold)
+        brand_font.setLetterSpacing(QFont.SpacingType.AbsoluteSpacing, 0.4)
+        brand.setFont(brand_font)
         layout.addWidget(brand)
 
-        # 更新提示按钮：默认隐藏，自动检查到新版本才出现。
-        # 放在品牌名右侧（左侧栏空间紧张，不放那里）。图标随主题色自动换色。
-        self._update_btn, self._update_icon_filter = self._make_tool_icon_btn(
-            "update", "发现新版本", width=28
-        )
+        # 更新提示按钮：默认隐藏，自动检查到新版本才出现
+        self._update_btn = self._tool_button("update", "发现新版本")
         self._update_btn.setVisible(False)
         self._update_btn.clicked.connect(self._show_update_dialog)
         layout.addWidget(self._update_btn)
@@ -479,37 +510,30 @@ class MainWindow(
 
         layout.addStretch()
 
-        # 缩放
+        # 缩放：只读比例 + 缩小 / 放大 / 重置（图标一律取图标库，不用字符符号）
         self._zoom_label = QLabel("适应")
-        self._zoom_label.setFixedWidth(44)
+        self._zoom_label.setObjectName("dsZoomLabel")
+        self._zoom_label.setFixedWidth(46)
         self._zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._zoom_label.setStyleSheet(
-            f"color: {tp.text_secondary.name()}; font-size: 10pt; background: transparent;"
-        ) # 前景色根据明暗主题
         layout.addWidget(self._zoom_label)
 
-        self._zoom_btns: list[QPushButton] = []
-        for text, tip, slot in [
-            ("−", "缩小 (Ctrl+滚轮)", lambda: self._viewer.zoom_out() or self._update_zoom_label()),
-            ("+", "放大 (Ctrl+滚轮)", lambda: self._viewer.zoom_in() or self._update_zoom_label()),
+        self._zoom_btns: list = []
+        for icon_name, tip, slot in [
+            ("zoom-out", "缩小（Ctrl+滚轮）", lambda: self._viewer.zoom_out() or self._update_zoom_label()),
+            ("zoom-in", "放大（Ctrl+滚轮）", lambda: self._viewer.zoom_in() or self._update_zoom_label()),
+            ("reload", "重置缩放", lambda: self._viewer.zoom_reset() or self._update_zoom_label()),
         ]:
-            btn = self._make_icon_btn(text, tip)
+            btn = self._tool_button(icon_name, tip)
             btn.clicked.connect(slot)
             self._zoom_btns.append(btn)
             layout.addWidget(btn)
 
-        # 重置缩放：SVG 图标（reload）
-        reset_btn, _ = self._make_tool_icon_btn("reload", "重置缩放", width=32)
-        reset_btn.clicked.connect(lambda: self._viewer.zoom_reset() or self._update_zoom_label())
-        self._zoom_btns.append(reset_btn)
-        layout.addWidget(reset_btn)
-
-        # 缩略图切换
-        self._minimap_btn, _ = self._make_tool_icon_btn("thumbnail", "切换缩略图导航", width=38)
-        self._minimap_btn.clicked.connect(lambda: self._minimap and self._minimap.toggle()) # 点击时切换缩略图导航
+        # 阅读工具组（仅阅读器页显示）
+        self._minimap_btn = self._tool_button("thumbnail", "缩略图导航")
+        self._minimap_btn.clicked.connect(lambda: self._minimap and self._minimap.toggle())
         layout.addWidget(self._minimap_btn)
 
-        self._translate_quick_btn, _ = self._make_tool_icon_btn("translate", "即时翻译选中文本", width=38)
+        self._translate_quick_btn = self._tool_button("translate", "即时翻译选中文本")
         self._translate_quick_btn.clicked.connect(self._open_quick_translate)
         layout.addWidget(self._translate_quick_btn)
 
@@ -522,39 +546,31 @@ class MainWindow(
         self._auto_translate_switch.toggled.connect(self._on_auto_translate_toggled)
         layout.addWidget(self._auto_translate_switch)
 
-        # 分隔
-        sep = QFrame()
-        sep.setFrameShape(QFrame.Shape.VLine)
-        sep.setStyleSheet(f"color: {tp.divider.name()}; background: transparent;")
-        layout.addWidget(sep)
+        # 分组细线：阅读工具与全局动作之间唯一的分层手段
+        layout.addWidget(Divider("vertical"))
 
         # 主题切换（暗色主题显示 sun，亮色主题显示 moon）
-        self._theme_btn, self._theme_icon_filter = self._make_tool_icon_btn(
-            "sun" if theme_manager.is_dark else "moon", "切换亮色/暗色主题", width=40
+        self._theme_btn = self._tool_button(
+            "sun" if theme_manager.is_dark else "moon", "切换亮色/暗色主题"
         )
         self._theme_btn.clicked.connect(self._on_toggle_theme)
         layout.addWidget(self._theme_btn)
 
-        # 主操作（配置已移出侧栏，动作必须留在手边）
-        self._open_btn, _ = self._make_tool_icon_btn("file", "打开 PDF", width=34)
+        # 次要动作：打开 PDF（书架页由页头「导入」承担，见 _apply_page_context）
+        self._open_btn = self._tool_button("file", "打开 PDF")
         layout.addWidget(self._open_btn)
 
-        self._translate_toolbar_btn, _ = self._make_tool_icon_btn(
-            "translate", "翻译当前文档", width=34
-        )
+        # 每页唯一主行动：翻译当前文档（实心强调底）
+        self._translate_toolbar_btn = self._tool_button("translate", "翻译这篇", text="翻译", role="primary")
         self._translate_toolbar_btn.setEnabled(False)
         layout.addWidget(self._translate_toolbar_btn)
 
-        self._settings_btn, _ = self._make_tool_icon_btn("settings", "设置", width=34)
+        self._settings_btn = self._tool_button("settings", "设置")
         layout.addWidget(self._settings_btn)
 
-        # 下载
-        self._download_btn = QPushButton(" 下载译文")
-        self._download_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        # 次级动作：下载译文（图标 + 文字，非主行动）
+        self._download_btn = self._tool_button("download", "将翻译结果另存", text="下载译文")
         self._download_btn.setEnabled(False)
-        self._download_btn.setToolTip("将翻译结果保存到指定位置")
-        _dl_hover = IconHoverFilter(self._download_btn, "download", size=16)
-        self._icon_hovers.append(_dl_hover)
         self._download_btn.clicked.connect(self._on_download)
         layout.addWidget(self._download_btn)
 
@@ -564,12 +580,7 @@ class MainWindow(
         self._apply_toolbar_styles()
         return bar
 
-    def _make_icon_btn(self, text: str, tooltip: str, width: int = 32) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setFixedSize(width, 28)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setToolTip(tooltip)
-        return btn
+
 
     # ── 版本更新检查 ─────────────────────────────────────────
 
@@ -623,92 +634,67 @@ class MainWindow(
             QUrl(url or "https://github.com/pudaa/FormTransPDF/releases/latest")
         )
 
-    def _make_tool_icon_btn(self, icon_name: str, tooltip: str, width: int = 32):
-        """创建带主题色 SVG 图标的工具栏按钮（hover 自动反色切换）。
+    # ── 工具栏 / 标签行按钮工厂 ──────────────────────────────
 
-        返回 (按钮, IconHoverFilter)。
-        """
-        btn = QPushButton()
-        btn.setFixedSize(width, 28)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setToolTip(tooltip)
-        hover = IconHoverFilter(btn, icon_name, size=18)
-        self._icon_hovers.append(hover)
-        return btn, hover
+    def _tool_button(
+        self,
+        icon_name: str,
+        tooltip: str = "",
+        text: str = "",
+        role: str = "secondary",
+    ) -> ToolbarButton:
+        """标题栏按钮（§6.6）：图标取色/悬停/选中态由组件与全局 QSS 负责。"""
+        btn = ToolbarButton(icon_name, text, tooltip=tooltip, role=role)
+        btn.setFixedHeight(28)
+        self._tool_buttons.append(btn)
+        return btn
+
+    # ── 工具栏 / 标签行按钮工厂 ──────────────────────────────
+
+    def _tool_button(
+        self,
+        icon_name: str,
+        tooltip: str = "",
+        text: str = "",
+        role: str = "secondary",
+    ) -> ToolbarButton:
+        """标题栏按钮（§6.6）：图标取色/悬停/选中态由组件与全局 QSS 负责。"""
+        btn = ToolbarButton(icon_name, text, tooltip=tooltip, role=role)
+        btn.setFixedHeight(28)
+        self._tool_buttons.append(btn)
+        return btn
+
+    def _view_toggle(
+        self, icon_name: str, text: str, tooltip: str, slot=None
+    ) -> ToolbarButton:
+        """标签行的视图切换按钮（原文/译文/粗糙翻译）：checked 态 accent_muted。"""
+        btn = ToolbarButton(icon_name, text, tooltip=tooltip, checkable=True)
+        btn.setFixedHeight(26)
+        if slot is not None:
+            btn.clicked.connect(slot)
+        self._tool_buttons.append(btn)
+        return btn
 
     def _apply_toolbar_styles(self) -> None:
-        """应用/刷新顶栏样式（主题切换时调用）"""
-        tp = self._tp
-        bar_style = (
-            f"background-color: {tp.background.name()};"
-            f"border-bottom: 1px solid {tp.divider.name()};"
-        )
-        if hasattr(self, "_toolbar_widget"):
-            self._toolbar_widget.setStyleSheet(bar_style)
-
-        icon_btn_style = (
-            f"QPushButton {{"
-            f"  background-color: {tp.surface.name()};"
-            f"  color: {tp.accent.name()};"
-            f"  border: 1px solid {tp.divider.name()};"
-            f"  border-radius: 4px; font-size: 14pt;"
-            f"  padding: 0;"                     # ← 去掉默认内边距
-            f"}}"
-            f"QPushButton:hover {{"
-            f"  background-color: {tp.accent.name()};"
-            f"  color: {_contrast_text(tp.accent).name()};"
-            f"  border-color: {tp.accent.name()};"
-            f"}}"
-            f"QPushButton:pressed {{"
-            f"  background-color: {tp.accent_press.name()};"
-            f"  color: {_contrast_text(tp.accent_press).name()};"
-            f"}}"
-        )
-        for btn in [
-            self._nav_btn,
-            self._theme_btn,
-            self._minimap_btn,
-            self._translate_quick_btn,
-            self._open_btn,
-            self._translate_toolbar_btn,
-            self._settings_btn,
-        ]:
-            btn.setStyleSheet(icon_btn_style)
-        if hasattr(self, "_zoom_btns"):
-            for btn in self._zoom_btns:
-                btn.setStyleSheet(icon_btn_style)
-
-        dl_style = (
-            f"QPushButton {{ background-color: {tp.accent_muted.name()};"
-            f"color: {tp.accent.name()};"
-            f"border: 1px solid {tp.accent.name()}; border-radius: 4px;"
-            f"padding: 4px 12px; font-size: 10pt; font-weight: 500; }}"
-            f"QPushButton:hover {{ background-color: {tp.accent.name()};"
-            f"color: {_contrast_text(tp.accent).name()}; }}"
-            f"QPushButton:disabled {{ background-color: transparent;"
-            f"color: {tp.text_disabled.name()};"
-            f"border-color: {tp.text_disabled.name()}; }}"
-        )
-        self._download_btn.setStyleSheet(dl_style)
-
-        self._zoom_label.setStyleSheet(
-            f"color: {tp.text_secondary.name()}; font-size: 10pt; background: transparent;"
-        )
-
-        # 窗口控制按钮（SVG 图标 / hover 背景）随主题刷新
+        """刷新标题栏：底色/分隔线由全局 QSS（objectName）负责，这里只同步图标。"""
+        for btn in getattr(self, "_tool_buttons", []):
+            btn.refresh_theme()
         if hasattr(self, "_win_controls"):
             self._win_controls.refresh_theme()
 
     # ── 标签行（文档标签页 + 原文/译文切换，单行合并）────────
 
     def _build_tab_row(self) -> QWidget:
+        """阅读器次级条（§7.2 ②）：文档标签 + 页码 + 视图切换，高 36px。"""
         row = QWidget()
-        row.setFixedHeight(DocumentTabBar.BAR_HEIGHT + 4)
+        row.setObjectName("dsTabRow")
+        row.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row.setFixedHeight(36)
         self._tab_row_widget = row
 
         layout = QHBoxLayout(row)
-        layout.setContentsMargins(8, 2, 8, 0)
-        layout.setSpacing(6)
+        layout.setContentsMargins(SPACE_SM, 0, SPACE_SM, 0)
+        layout.setSpacing(SPACE_XS)
 
         # 多文档标签页（浏览器式，可关闭）
         self._doc_tab_bar = DocumentTabBar()
@@ -717,36 +703,38 @@ class MainWindow(
         self._doc_tab_bar.tabs_reordered.connect(self._on_doc_tabs_reordered)
         layout.addWidget(self._doc_tab_bar, stretch=1)
 
-        # 原文/译文切换（作用于当前文档标签页，各标签独立记忆）
-        self._view_source_btn = self._make_view_toggle("原文", self._on_view_source)
-        self._view_result_btn = self._make_view_toggle("译文", self._on_view_result)
-        self._view_source_btn.setToolTip("查看原始文档")
-        self._view_result_btn.setToolTip("查看翻译结果")
+        # 页码：右 25% 只读统计区（等宽数字，不做按钮）
+        self._page_label = QLabel("")
+        self._page_label.setObjectName("dsPageIndicator")
+        self._page_label.setFont(create_mono_font(TYPE_MICRO))
+        self._page_label.setAlignment(
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        )
+        self._page_label.setFixedWidth(60)
+        layout.addWidget(self._page_label)
+
+        # 原文 / 译文切换（作用于当前文档标签页，各标签独立记忆）
+        self._view_source_btn = self._view_toggle(
+            "document", "原文", "查看原始文档", self._on_view_source
+        )
+        self._view_result_btn = self._view_toggle(
+            "web", "译文", "查看翻译结果", self._on_view_result
+        )
         layout.addWidget(self._view_source_btn)
         layout.addWidget(self._view_result_btn)
 
-        # 粗糙翻译：单按钮三态（原文 → 点击=开始翻译/复用内存 → 译文；再点=原文）
-        self._rough_btn = QPushButton(" 粗糙翻译")
-        self._rough_btn.setFixedHeight(24)
-        self._rough_btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        self._rough_btn.setCheckable(True)
-        self._rough_btn.setEnabled(False)
-        self._rough_btn.setToolTip(
-            "粗糙翻译：点击切换到译文；再点切回原文"
+        # 粗糙翻译：单按钮三态（原文 → 开始/复用 → 译文；再点回原文）
+        self._rough_btn = self._view_toggle(
+            "translate", "粗糙翻译", "粗糙翻译：点击切换到译文；再点切回原文"
         )
+        self._rough_btn.setEnabled(False)
         self._rough_btn.toggled.connect(self._on_rough_toggled)
         layout.addWidget(self._rough_btn)
 
         self._sync_view_toggle_ui()
         return row
 
-    def _make_view_toggle(self, text: str, slot) -> QPushButton:
-        btn = QPushButton(text)
-        btn.setFixedHeight(24)
-        btn.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn.setCheckable(True)
-        btn.clicked.connect(slot)
-        return btn
+
 
     def _on_view_source(self) -> None:
         self._set_active_view("source")
@@ -792,6 +780,8 @@ class MainWindow(
         else:
             self._viewer.clear()
         self._setup_minimap()
+        self._sync_page_label_scroll()
+        self._update_page_label()
         self._update_zoom_label()
         self._sync_view_toggle_ui()
         self._sync_download_btn()
@@ -818,44 +808,49 @@ class MainWindow(
         has_rough = bool(self._viewer.has_rough_translations())
         self._download_btn.setEnabled(has_babel or has_rough)
 
+    # ── 页码（阅读器次级条的只读统计）───────────────────────
+
+    def _sync_page_label_scroll(self) -> None:
+        """把页码刷新挂到滚动条；viewer 重建后由 _destroy_minimap 复位重连。"""
+        if getattr(self, "_page_label_synced", False):
+            return
+        try:
+            self._viewer.verticalScrollBar().valueChanged.connect(
+                self._on_scroll_page_changed
+            )
+        except Exception:  # noqa: BLE001 - viewer 尚未就绪
+            return
+        self._page_label_synced = True
+
+    def _on_scroll_page_changed(self, _value: int) -> None:
+        """滚动中不逐帧读页码，停手 120ms 后再刷新一次。"""
+        timer = getattr(self, "_page_timer", None)
+        if timer is not None and not timer.isActive():
+            timer.start()
+
+    def _update_page_label(self) -> None:
+        """标签行页码：当前页 / 总页数（等宽数字，只读）。"""
+        label = getattr(self, "_page_label", None)
+        if label is None:
+            return
+        try:
+            total = int(self._viewer.page_count or 0)
+        except Exception:  # noqa: BLE001 - 无文档时退化为空
+            total = 0
+        if total <= 0:
+            label.setText("")
+            return
+        current = min(max(self._current_reader_page(), 0), total - 1)
+        label.setText(f"{current + 1} / {total}")
+
     def _apply_tab_row_styles(self) -> None:
-        tp = self._tp
+        """标签行样式由全局 QSS（dsTabRow / dsToolbarBtn）与组件自管，这里只同步图标。"""
         if not hasattr(self, "_tab_row_widget"):
             return
-        self._tab_row_widget.setStyleSheet(f"background-color: {tp.background.name()};")
-        if not hasattr(self, "_view_source_btn"):
-            return
-        for btn, icon_name in (
-            (self._view_source_btn, "document"),
-            (self._view_result_btn, "web"),
-            (self._rough_btn, "translate"),
-        ):
-            if btn.isChecked():
-                icon_color = _contrast_text(tp.accent)
-                style = (
-                    f"QPushButton {{ background-color: {tp.accent.name()};"
-                    f"color: {icon_color.name()};"
-                    f"border: 1px solid {tp.accent.name()}; border-radius: 4px;"
-                    f"font-size: 9pt; padding: 0 10px; }}"
-                )
-            else:
-                icon_color = tp.accent if btn.isEnabled() else tp.text_disabled
-                style = (
-                    f"QPushButton {{ background-color: transparent;"
-                    f"color: {tp.text_secondary.name()};"
-                    f"border: 1px solid {tp.divider.name()}; border-radius: 4px;"
-                    f"font-size: 9pt; padding: 0 10px; }}"
-                    f"QPushButton:hover {{ background-color: {tp.surface_hover.name()};"
-                    f"color: {tp.text_primary.name()}; }}"
-                    f"QPushButton:disabled {{ color: {tp.text_disabled.name()};"
-                    f"border-color: {tp.divider.name()}; }}"
-                )
-            btn.setIcon(svg_icon(icon_name, icon_color, 14))
-            btn.setStyleSheet(style)
-
-    # ═══════════════════════════════════════════════════════════
-    # 文档标签页管理
-    # ═══════════════════════════════════════════════════════════
+        for name in ("_view_source_btn", "_view_result_btn", "_rough_btn"):
+            btn = getattr(self, name, None)
+            if btn is not None:
+                btn.refresh_theme()
 
     def _on_doc_tab_activated(self, index: int) -> None:
         if index == self._active_doc_index:
@@ -1123,7 +1118,7 @@ class MainWindow(
         self._progress.hide()
         if failed > 0:
             self._settings.set_status(
-                f"粗糙翻译完成：{ok} 段成功，{failed} 段失败 — 再次点击「粗译」可重试失败段",
+                f"粗糙翻译完成 · 成功 {ok} 段 · 失败 {failed} 段",
                 is_error=True,
             )
         else:
@@ -1195,10 +1190,10 @@ class MainWindow(
         applied = self._load_rough_sidecar()
         if applied > 0:
             self._settings.set_status(
-                f"文本层就绪 — 已载入历史粗译 {applied} 段，点击「粗译」查看"
+                f"文本层就绪 · 已载入历史粗译 {applied} 段"
             )
         else:
-            self._settings.set_status("文本层就绪 — 可以开始粗糙翻译")
+            self._settings.set_status("文本层就绪")
 
     def _sync_rough_ui(self) -> None:
         """按 viewer 当前状态同步粗糙翻译按钮（标签行）。"""
@@ -1244,36 +1239,24 @@ class MainWindow(
             self._refresh_theme()
 
     def _refresh_theme(self) -> None:
-        """刷新所有内联样式"""
-        tp = self._tp
-        self.centralWidget().setStyleSheet(f"background-color: {tp.canvas.name()};")
-        self._sidebar.setStyleSheet(f"QWidget#sidebar {{ background-color: {tp.background.name()}; }}")
-        self._sidebar_sep.setStyleSheet(f"color: {tp.divider.name()};")
-        if hasattr(self, "_sidebar_divider"):
-            self._sidebar_divider.setStyleSheet(
-                f"QFrame#sidebarDivider {{ background: {tp.divider.name()};"
-                "border: none; min-height: 1px; max-height: 1px; }"
-            )
+        """主题切换：配色一律走全局 QSS，这里只重刷图标与动态属性。"""
         self._apply_toolbar_styles()
         self._apply_tab_row_styles()
-
-        # 更新主题按钮图标与所有主题色 SVG 图标
         self._refresh_icons()
-
         if self._quick_translate_dialog:
             self._quick_translate_dialog.refresh_theme()
-
-        # 更新 PDF 容器背景
+        # PDF 容器背景
         self._viewer.refresh_theme()
 
     def _refresh_icons(self) -> None:
-        """主题切换后按新主题重建所有 SVG 图标颜色"""
+        """主题切换后按新主题重建所有 SVG 图标颜色。"""
         if hasattr(self, "_doc_tab_bar"):
             self._doc_tab_bar.refresh_theme()
-        if self._theme_icon_filter is not None:
-            self._theme_icon_filter.set_icon_name("sun" if theme_manager.is_dark else "moon")
-        for hover in self._icon_hovers:
-            hover.refresh_theme()
+        theme_btn = getattr(self, "_theme_btn", None)
+        if theme_btn is not None:
+            theme_btn.set_icon_name("sun" if theme_manager.is_dark else "moon")
+        for btn in getattr(self, "_tool_buttons", []):
+            btn.refresh_theme()
         if hasattr(self, "_auto_translate_switch"):
             self._auto_translate_switch.refresh_theme()
         if hasattr(self, "_settings"):
@@ -1379,6 +1362,7 @@ class MainWindow(
             "_auto_translate_switch",
             "_download_btn",
             "_translate_toolbar_btn",
+            "_open_btn",     # 书架页的导入入口在页头，顶栏不再重复
         ):
             widget = getattr(self, attr, None)
             if widget is not None:
@@ -1490,43 +1474,115 @@ class MainWindow(
             self._go_reader()
 
     def _build_status_bar(self) -> QWidget:
-        """窗口底部状态条：状态文字 + 翻译进度。"""
-        tp = self._tp
+        """底部状态条：1px 细线 + TYPE_META 状态文字 + 进度（高 26，§6.3）。"""
         bar = QWidget()
-        bar.setObjectName("statusBar")
-        bar.setFixedHeight(26)
-        bar.setStyleSheet(
-            f"QWidget#statusBar {{ background-color: {tp.background.name()};"
-            f" border-top: 1px solid {tp.divider.name()}; }}"
-        )
-        layout = QHBoxLayout(bar)
-        layout.setContentsMargins(12, 0, 12, 0)
-        layout.setSpacing(10)
+        bar.setFixedHeight(STATUSBAR_HEIGHT)
+
+        outer = QVBoxLayout(bar)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.setSpacing(0)
+        outer.addWidget(Divider())          # 上边线：文档界面唯一的分层手段
+
+        inner = QWidget()
+        inner.setObjectName("dsStatusBar")
+        inner.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
+        row = QHBoxLayout(inner)
+        row.setContentsMargins(SPACE_MD, 0, SPACE_MD, 0)
+        row.setSpacing(SPACE_SM)
 
         self._status_label = QLabel("就绪")
-        self._status_label.setStyleSheet(
-            f"color: {tp.text_secondary.name()}; background: transparent; font-size: 9pt;"
-        )
-        layout.addWidget(self._status_label, 1)
+        self._status_label.setObjectName("dsStatusLabel")
+        row.addWidget(self._status_label, 1)
 
         self._progress = QProgressBar()
-        self._progress.setFixedWidth(180)
-        self._progress.setFixedHeight(6)
+        self._progress.setFixedWidth(160)
+        self._progress.setFixedHeight(4)
         self._progress.setTextVisible(False)
         self._progress.setVisible(False)
-        layout.addWidget(self._progress)
+        row.addWidget(self._progress)
+
+        # 任务中心入口：图标按钮，不占位（面板才是内容）
+        self._tasks_btn = self._tool_button("task", "任务中心（Ctrl+J）")
+        self._tasks_btn.clicked.connect(self._toggle_tasks)
+        row.addWidget(self._tasks_btn)
+
+        outer.addWidget(inner, 1)
         return bar
 
+    # ═══════════════════════════════════════════════════════════
+    # 任务中心（浮层）
+    # ═══════════════════════════════════════════════════════════
+
+    def _toggle_tasks(self) -> None:
+        """显示/隐藏任务中心浮层。"""
+        panel = getattr(self, "_task_panel", None)
+        if panel is None:
+            return
+        if panel.isVisible():
+            panel.hide()
+            return
+        self._refresh_tasks()
+        panel.adjustSize()
+        panel.show()
+        self._position_task_panel()
+
+    def _position_task_panel(self) -> None:
+        """浮层贴在窗口右下象限（状态条之上）——F 型布局里最低优先级的角落。"""
+        panel = getattr(self, "_task_panel", None)
+        if panel is None:
+            return
+        panel.adjustSize()
+        x = max(SPACE_LG, self.width() - panel.width() - SPACE_LG)
+        y = max(SPACE_LG, self.height() - STATUSBAR_HEIGHT - panel.height() - SPACE_LG)
+        panel.move(x, y)
+        panel.raise_()
+
+    def _refresh_tasks(self) -> None:
+        """把批量队列与失败清单同步到浮层。"""
+        panel = getattr(self, "_task_panel", None)
+        if panel is None:
+            return
+        items = getattr(self, "_batch_items", [])
+        if items:
+            panel.set_batch(items)
+        else:
+            panel.reset()
+        panel.set_failures(getattr(self, "_batch_failures", []))
+        if panel.isVisible():
+            self._position_task_panel()
+
+    def _set_engine_state(self, state: str, detail: str = "") -> None:
+        """引擎状态（idle / loading / ready / failed）→ 任务中心。"""
+        panel = getattr(self, "_task_panel", None)
+        if panel is not None:
+            panel.set_engine(state, detail)
+
+    def _mark_batch_result(self, ok: bool, error: str = "") -> None:
+        """记录当前批量篇目的结果（由 _run_translate 的 finally 调用）。"""
+        if not getattr(self, "_batch_active", False):
+            return
+        for item in getattr(self, "_batch_items", []):
+            if item.get("state") == "running":
+                item["state"] = "done" if ok else "failed"
+                item["error"] = "" if ok else (error or "翻译失败")
+                if not ok:
+                    self._batch_failures.append(
+                        {"title": item.get("title", ""), "error": item["error"]}
+                    )
+                break
+        self._refresh_tasks()
+
     def _on_status_text(self, text: str, is_error: bool = False) -> None:
-        """把设置面板的状态镜像到窗口底部状态条。"""
+        """把设置面板的状态镜像到底部状态条（配色走全局 QSS，错误态换 objectName）。"""
         if not hasattr(self, "_status_label"):
             return
-        tp = self._tp
-        color = getattr(tp, "ember", tp.text_secondary) if is_error else tp.text_secondary
-        self._status_label.setStyleSheet(
-            f"color: {color.name()}; background: transparent; font-size: 9pt;"
-        )
-        self._status_label.setText(text)
+        name = "dsStatusError" if is_error else "dsStatusLabel"
+        label = self._status_label
+        if label.objectName() != name:
+            label.setObjectName(name)
+            label.style().unpolish(label)
+            label.style().polish(label)
+        label.setText(text)
 
     def _on_translating_changed(self, active: bool) -> None:
         self._translating_active = bool(active)
@@ -1583,6 +1639,20 @@ class MainWindow(
         self._batch_queue = list(pending)
         self._batch_total = len(pending) + skipped
         self._batch_active = True
+        # 任务中心：排队项带标题，供面板显示「第几篇 / 剩几篇」
+        self._batch_items = []
+        self._batch_failures = []
+        for doc_id in pending:
+            doc = self._library.documents.get(doc_id)
+            self._batch_items.append(
+                {
+                    "doc_id": doc_id,
+                    "title": (doc.title if doc else "") or f"#{doc_id}",
+                    "state": "queued",
+                    "error": "",
+                }
+            )
+        self._refresh_tasks()
         self._settings.set_status(
             f"批量翻译：{len(pending)} 篇排队" + (f"（跳过 {skipped} 篇）" if skipped else "")
         )
@@ -1601,6 +1671,10 @@ class MainWindow(
 
         doc_id = queue.pop(0)
         remaining = len(queue)
+        for item in getattr(self, "_batch_items", []):
+            if item.get("doc_id") == doc_id:
+                item["state"] = "running"
+        self._refresh_tasks()
         self._open_document(doc_id)
         self._go_reader()   # 批量执行时也停在阅读器页，能看到每篇的翻译进度
         doc = self._library.documents.get(doc_id)
@@ -1795,6 +1869,8 @@ class MainWindow(
         super().resizeEvent(event)
         if self._minimap and self._minimap.isVisible():
             self._position_minimap()
+        if getattr(self, "_task_panel", None) is not None and self._task_panel.isVisible():
+            self._position_task_panel()
 
     # ═══════════════════════════════════════════════════════════
     # 事件过滤器（viewer 尺寸变化 → minimap 跟随）

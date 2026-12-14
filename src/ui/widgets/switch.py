@@ -1,17 +1,21 @@
 """
 Switch — 自定义开关组件（已适配 FormTransPDF 主题）。
 
-开状态：主题强调色（暗色金 / 亮色青铜）；关状态：主题禁用灰；
-滑块为白色。颜色实时取自 theme_manager，主题切换后调用 refresh_theme() 重绘。
+开：强调色轨道（签章位，表示「这个开关正让产品做事」）；
+关：下沉井底 + 1px 描边，不用大块灰；滑块白，两套主题下都清晰。
+颜色实时取自 theme_manager，主题切换后调用 refresh_theme() 重绘。
 """
 
 from __future__ import annotations
 
 from PySide6.QtCore import Property, QEasingCurve, QPropertyAnimation, Qt, Signal
-from PySide6.QtGui import QColor, QPainter
+from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QWidget
 
-from src.ui.base.theme import theme_manager
+from src.ui.base.theme import HAIRLINE, MOTION_BASE, theme_manager
+
+# 滑块恒为白：落在金色轨道上仍要看得见，不随主题转暗
+_KNOB_COLOR = QColor(255, 255, 255)
 
 
 class Switch(QWidget):
@@ -20,7 +24,7 @@ class Switch(QWidget):
     toggled = Signal(bool)
 
     def __init__(self, parent: QWidget | None = None,
-                 width: int = 50, height: int = 26) -> None:
+                 width: int = 36, height: int = 20) -> None:
         super().__init__(parent)
         self.setFixedSize(width, height)
         self._checked = False
@@ -29,7 +33,7 @@ class Switch(QWidget):
         self.setMouseTracking(True)
 
         self._anim = QPropertyAnimation(self, b"slider_position")
-        self._anim.setDuration(180)
+        self._anim.setDuration(MOTION_BASE)   # 动效上限 200ms
         self._anim.setEasingCurve(QEasingCurve.Type.InOutCubic)
 
     # ── slider_position 属性（由动画驱动）───────────────────
@@ -96,23 +100,29 @@ class Switch(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         tp = theme_manager.palette
 
-        # 轨道颜色：开=强调色，关=禁用灰，hover 轻微提亮，禁用=弱化
+        # 轨道：开=强调色（签章位）；关=下沉井底 + 1px 描边；禁用=细线弱化
         if not self.isEnabled():
-            track = tp.divider
+            track, border = tp.divider, tp.divider
         elif self._checked:
-            track = tp.accent_hover if self._hovered else tp.accent
+            track, border = (tp.accent_hover if self._hovered else tp.accent), None
         else:
-            track = tp.text_secondary if self._hovered else tp.text_disabled
+            track, border = tp.surface_sunken, tp.outline_strong
 
-        radius = self.height() / 2.0
-        painter.setPen(Qt.PenStyle.NoPen)
+        radius = (self.height() - HAIRLINE) / 2.0
         painter.setBrush(track)
-        painter.drawRoundedRect(0, 0, self.width(), self.height(), radius, radius)
+        if border is None:
+            painter.setPen(Qt.PenStyle.NoPen)
+        else:
+            painter.setPen(QPen(border, HAIRLINE))
+        painter.drawRoundedRect(
+            0, 0, self.width() - 1, self.height() - 1, radius, radius
+        )
 
-        # 滑块（白色）
+        # 滑块
         size = self._slider_size()
         y = (self.height() - size) / 2.0
-        painter.setBrush(QColor("#ffffff"))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(_KNOB_COLOR)
         painter.drawEllipse(int(self._slider_position), int(y), size, size)
         painter.end()
 

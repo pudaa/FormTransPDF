@@ -4,22 +4,35 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtWidgets import (
     QComboBox,
-    QFormLayout,
-    QGroupBox,
+    QHBoxLayout,
     QLabel,
     QLineEdit,
     QPushButton,
     QVBoxLayout,
     QWidget,
-    QHBoxLayout,
 )
 
 from src.core.events import TranslationTask
+from src.ui.base.components import Divider, set_flag
 from src.ui.base.icon_factory import accent_icon, svg_icon
-from src.ui.base.theme import Colors, DIVIDER_STYLE, _contrast_text, theme_manager
+from src.ui.base.theme import (
+    CONTROL_HEIGHT,
+    CONTROL_HEIGHT_SM,
+    ICON_SM,
+    ROW_HEIGHT_SM,
+    SPACE_MD,
+    SPACE_SM,
+    SPACE_XL,
+    SPACE_XXL,
+    SPACE_XS,
+    _contrast_text,
+    theme_manager,
+)
 
 # ═══════════════════════════════════════════════════════════════
 # 翻译服务元数据 + 常用模型列表
@@ -215,6 +228,100 @@ from src.core.config import SETTINGS_APP, SETTINGS_ORG  # noqa: F401  兼容旧�
 from src.ui.services.config_store import ConfigStore
 
 
+
+# ═══════════════════════════════════════════════════════════════
+# 设置表单语法 —— 设置窗口各页与本面板共用（规范 §6.9）
+# 颜色与字号由设置窗口的样式表按 objectName 提供，这里只负责结构：
+# 标签列 160、行高 32、项间距 8、分组标题 + 下 1px 线。
+# ═══════════════════════════════════════════════════════════════
+
+FORM_LABEL_WIDTH = 160          # 标签列宽（§6.9）
+FORM_ROW_HEIGHT = ROW_HEIGHT_SM  # 表单行高 32
+
+
+def form_label(text: str) -> QLabel:
+    """标签列：左对齐、次要文字色，固定 160 宽。"""
+    label = QLabel(text)
+    label.setObjectName("settingsRowLabel")
+    label.setFixedWidth(FORM_LABEL_WIDTH)
+    label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    return label
+
+
+def _row_shell() -> tuple[QWidget, QHBoxLayout]:
+    """表单行外壳：无底无边，供样式表给透明底。"""
+    row = QWidget()
+    row.setObjectName("settingsRow")
+    row.setMinimumHeight(FORM_ROW_HEIGHT)
+    line = QHBoxLayout(row)
+    line.setContentsMargins(0, 0, 0, 0)
+    line.setSpacing(SPACE_MD)
+    return row, line
+
+
+def form_row(text: str, control: QWidget) -> QWidget:
+    """表单行：左标签列 + 右接控件（每行只放一个控件）。"""
+    row, line = _row_shell()
+    line.addWidget(form_label(text), 0, Qt.AlignmentFlag.AlignVCenter)
+    line.addWidget(control, 1, Qt.AlignmentFlag.AlignVCenter)
+    return row
+
+
+def toggle_row(check: QWidget) -> QWidget:
+    """布尔行：整行只有一个勾选项，文字即标签（不重复设标签列）。"""
+    row, line = _row_shell()
+    line.addWidget(check, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+    line.addStretch(1)
+    return row
+
+
+def indent_row(widget: QWidget) -> QWidget:
+    """说明行：左缘与控件列对齐，不占标签列。"""
+    row = QWidget()
+    row.setObjectName("settingsRow")
+    line = QHBoxLayout(row)
+    line.setContentsMargins(FORM_LABEL_WIDTH + SPACE_MD, 0, 0, 0)
+    line.addWidget(widget, 1)
+    return row
+
+
+def action_row(*widgets: QWidget, indent: bool = True) -> QWidget:
+    """动作行：按钮左缘与上方控件对齐（indent=False 时贴左）。"""
+    row = QWidget()
+    row.setObjectName("settingsRow")
+    line = QHBoxLayout(row)
+    line.setContentsMargins(FORM_LABEL_WIDTH + SPACE_MD if indent else 0, 0, 0, 0)
+    line.setSpacing(SPACE_SM)
+    for widget in widgets:
+        line.addWidget(widget, 0, Qt.AlignmentFlag.AlignVCenter)
+    line.addStretch(1)
+    return row
+
+
+def form_group(title: str, *children: QWidget) -> QWidget:
+    """分组：TYPE_SUBTITLE/500 标题 + 下 1px 线 + 子内容（项间距 8）。"""
+    group = QWidget()
+    group.setObjectName("settingsGroup")
+    column = QVBoxLayout(group)
+    column.setContentsMargins(0, 0, 0, 0)
+    column.setSpacing(0)
+
+    head = QLabel(title)
+    head.setObjectName("settingsGroupTitle")
+    column.addWidget(head)
+    column.addSpacing(SPACE_SM)
+    column.addWidget(Divider("horizontal"))
+    column.addSpacing(SPACE_MD)
+
+    body = QVBoxLayout()
+    body.setContentsMargins(0, 0, 0, 0)
+    body.setSpacing(SPACE_SM)
+    for child in children:
+        body.addWidget(child)
+    column.addLayout(body)
+    return group
+
+
 # ═══════════════════════════════════════════════════════════════
 # 设置面板
 # ═══════════════════════════════════════════════════════════════
@@ -240,77 +347,67 @@ class SettingsPanel(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(10, 4, 10, 6)
-        root.setSpacing(6)
+        root.setContentsMargins(SPACE_XL, SPACE_XL, SPACE_XL, SPACE_XL)
+        root.setSpacing(SPACE_XXL)
 
         # ── 翻译服务 ──
-        svc_group = QGroupBox("翻译引擎")
-        svc_layout = QFormLayout(svc_group)
-        svc_layout.setSpacing(6)
-        svc_layout.setContentsMargins(8, 4, 8, 6)
-
         self._translator_combo = QComboBox()
         for key, meta in TRANSLATOR_OPTIONS.items():
             self._translator_combo.addItem(meta["label"], key)
         self._translator_combo.currentIndexChanged.connect(self._on_translator_changed)
         self._translator_combo.currentIndexChanged.connect(self._auto_save)
-        svc_layout.addRow("服务:", self._translator_combo)
+        self._translator_row = form_row("服务", self._translator_combo)
 
         self._api_key_input = QLineEdit()
         self._api_key_input.setEchoMode(QLineEdit.EchoMode.Password)
-        self._api_key_input.setPlaceholderText("sk-...")
+        self._api_key_input.setPlaceholderText("sk-…")
         self._api_key_input.textChanged.connect(self._auto_save)
-        svc_layout.addRow("API Key:", self._api_key_input)
+        self._api_key_row = form_row("API Key", self._api_key_input)
 
-        # 模型：可编辑下拉框 + 刷新按钮
-        model_row = QWidget()
-        model_row_layout = QHBoxLayout(model_row)
-        model_row_layout.setContentsMargins(0, 0, 0, 0)
-        model_row_layout.setSpacing(4)
-
+        # 模型：可编辑下拉框 + 刷新（刷新是下拉的附属动作，归在同一行）
         self._model_combo = QComboBox()
         self._model_combo.setEditable(True)
         self._model_combo.setInsertPolicy(QComboBox.InsertPolicy.NoInsert)
         self._model_combo.lineEdit().setPlaceholderText("输入或选择模型…")
         self._model_combo.currentTextChanged.connect(self._auto_save)
-        model_row_layout.addWidget(self._model_combo, 1)
 
         self._refresh_btn = QPushButton("刷新")
-        self._refresh_btn.setFixedWidth(52)
+        self._refresh_btn.setObjectName("settingsSecondaryBtn")
+        self._refresh_btn.setFixedSize(64, CONTROL_HEIGHT_SM)
         self._refresh_btn.setToolTip("从服务端拉取最新可用模型列表（需已填写 API Key）")
         self._refresh_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._refresh_btn.clicked.connect(self._on_refresh_models)
-        model_row_layout.addWidget(self._refresh_btn)
 
-        svc_layout.addRow("模型:", model_row)
+        model_line = QWidget()
+        model_line.setObjectName("settingsControlLine")
+        model_layout = QHBoxLayout(model_line)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.setSpacing(SPACE_SM)
+        model_layout.addWidget(self._model_combo, 1)
+        model_layout.addWidget(self._refresh_btn, 0)
+        self._model_row = form_row("模型", model_line)
 
         self._base_url_input = QLineEdit()
         self._base_url_input.setPlaceholderText("留空使用默认")
         self._base_url_input.textChanged.connect(self._auto_save)
-        svc_layout.addRow("Base URL:", self._base_url_input)
+        self._base_url_row = form_row("Base URL", self._base_url_input)
 
-        self._ollama_hint = QLabel("Ollama 无需 API Key；请确保服务已启动")
-        self._ollama_hint.setStyleSheet(
-            f"color: {Colors.AMBER.name()}; font-size: 9pt; padding: 2px 0;"
-        )
+        self._ollama_hint = QLabel("")
+        self._ollama_hint.setObjectName("settingsHint")
         self._ollama_hint.setWordWrap(True)
-        self._ollama_hint.setVisible(False)
-        svc_layout.addRow(self._ollama_hint)
+        self._hint_row = indent_row(self._ollama_hint)
+        self._hint_row.setVisible(False)
 
-        root.addWidget(svc_group)
-
-        # ── 分隔 ──
-        sep1 = QLabel()
-        sep1.setObjectName("sectionDivider")
-        sep1.setStyleSheet(DIVIDER_STYLE)
-        root.addWidget(sep1)
+        root.addWidget(form_group(
+            "翻译服务",
+            self._translator_row,
+            self._api_key_row,
+            self._model_row,
+            self._base_url_row,
+            self._hint_row,
+        ))
 
         # ── 语言 ──
-        lang_group = QGroupBox("语言")
-        lang_layout = QFormLayout(lang_group)
-        lang_layout.setSpacing(6)
-        lang_layout.setContentsMargins(8, 4, 8, 6)
-
         self._lang_in_combo = QComboBox()
         self._lang_out_combo = QComboBox()
         for code, name in LANGUAGE_OPTIONS:
@@ -320,51 +417,52 @@ class SettingsPanel(QWidget):
         self._lang_out_combo.setCurrentText("中文")
         self._lang_in_combo.currentIndexChanged.connect(self._auto_save)
         self._lang_out_combo.currentIndexChanged.connect(self._auto_save)
+        root.addWidget(form_group(
+            "语言",
+            form_row("源语言", self._lang_in_combo),
+            form_row("目标语言", self._lang_out_combo),
+        ))
 
-        lang_layout.addRow("源语言:", self._lang_in_combo)
-        lang_layout.addRow("目标语言:", self._lang_out_combo)
-
-        # 输出模式（同时决定 BabelDoc 精确翻译的呈现形式与粗糙翻译的查看器布局）
+        # ── 输出模式 ──
         self._output_mode_combo = QComboBox()
         self._output_mode_combo.addItem("双语对照（原文+译文双栏）", "dual")
         self._output_mode_combo.addItem("纯译文（译文单栏）", "mono")
         self._output_mode_combo.currentIndexChanged.connect(self._auto_save)
-        lang_layout.addRow("输出模式:", self._output_mode_combo)
+        root.addWidget(form_group("输出", form_row("输出模式", self._output_mode_combo)))
 
-        root.addWidget(lang_group)
+        root.addStretch(1)
 
-        # ── 操作 ──
-        sep2 = QLabel()
-        sep2.setObjectName("sectionDivider")
-        sep2.setStyleSheet(DIVIDER_STYLE)
-        root.addWidget(sep2)
+        # ── 页脚：状态 + 翻译动作 ──
+        root.addWidget(Divider("horizontal"))
+        footer = QHBoxLayout()
+        footer.setContentsMargins(0, SPACE_XS, 0, 0)
+        footer.setSpacing(SPACE_SM)
 
-        action_layout = QHBoxLayout()
-        action_layout.setSpacing(6)
+        self._status_label = QLabel("就绪 — 请载入 PDF")
+        self._status_label.setObjectName("settingsStatus")
+        set_flag(self._status_label, "tone", "muted")
+        self._status_label.setWordWrap(True)
+        footer.addWidget(self._status_label, 1)
 
-        self._select_btn = QPushButton(" 选择")
-        self._select_btn.setIcon(accent_icon("file", 16))
+        self._select_btn = QPushButton("选择 PDF")
+        self._select_btn.setObjectName("settingsSecondaryBtn")
+        self._select_btn.setIcon(accent_icon("file", ICON_SM))
         self._select_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._select_btn.setToolTip("选择 PDF 文件")
-        action_layout.addWidget(self._select_btn)
+        self._select_btn.setFixedHeight(CONTROL_HEIGHT)
+        footer.addWidget(self._select_btn, 0)
 
-        self._translate_btn = QPushButton(" 翻译")
+        self._translate_btn = QPushButton("翻译")
         self._translate_btn.setObjectName("primaryBtn")
         self._translate_btn.setIcon(
-            svg_icon("translate", _contrast_text(theme_manager.palette.accent), 16)
+            svg_icon("translate", _contrast_text(theme_manager.palette.accent), ICON_SM)
         )
         self._translate_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self._translate_btn.setFixedHeight(CONTROL_HEIGHT)
         self._translate_btn.setEnabled(False)
-        action_layout.addWidget(self._translate_btn)
+        footer.addWidget(self._translate_btn, 0)
 
-        root.addLayout(action_layout)
-
-        # ── 状态 ──
-        self._status_label = QLabel("就绪 — 请载入 PDF")
-        self._status_label.setObjectName("statusLabel")
-        self._status_label.setStyleSheet(f"background: transparent;")
-        self._status_label.setWordWrap(True)
-        root.addWidget(self._status_label)
+        root.addLayout(footer)
 
     # ═══════════════════════════════════════════════════════════
     # 持久化
@@ -437,12 +535,11 @@ class SettingsPanel(QWidget):
     def set_pdf_loaded(self, path: str, loaded: bool = True) -> None:
         self._translate_btn.setEnabled(loaded)
         if loaded:
-            from pathlib import Path
             self._status_label.setText(f"已加载: {Path(path).name}")
-            self._status_label.setStyleSheet(f"color: {Colors.MOSS.name()}; font-size: 10pt;")
+            set_flag(self._status_label, "tone", "success")
         else:
             self._status_label.setText("就绪 — 请载入 PDF")
-            self._status_label.setStyleSheet(f"color: {Colors.ASH.name()}; font-size: 10pt;")
+            set_flag(self._status_label, "tone", "muted")
 
     def set_translating(self, active: bool) -> None:
         self._translate_btn.setEnabled(not active)
@@ -455,8 +552,7 @@ class SettingsPanel(QWidget):
         self.translating_changed.emit(active)
 
     def set_status(self, text: str, is_error: bool = False) -> None:
-        color = Colors.EMBER.name() if is_error else Colors.ASH.name()
-        self._status_label.setStyleSheet(f"color: {color}; font-size: 10pt;")
+        set_flag(self._status_label, "tone", "error" if is_error else "muted")
         self._status_label.setText(text)
         self.status_changed.emit(text, is_error)
 
@@ -524,17 +620,14 @@ class SettingsPanel(QWidget):
         is_ollama = (key == "ollama")
         is_local = (key == "local")
 
-        self._api_key_input.setVisible(needs_key)
-        self._model_combo.setVisible(needs_model and not is_local)  # 内置引擎只有一档，隐藏下拉
-        self._base_url_input.setVisible(not is_local)               # 端点由引擎动态分配
+        self._api_key_row.setVisible(needs_key)
+        self._model_row.setVisible(needs_model and not is_local)  # 内置引擎只有一档，隐藏下拉
+        self._base_url_row.setVisible(not is_local)               # 端点由引擎动态分配
         if is_local:
-            self._ollama_hint.setText(
-                "内置翻译引擎：首次翻译时自动加载 Hy-MT3（约 1.3 GB），"
-                "空闲 4 分钟后自动释放显存。无需 API Key 或其他配置。"
-            )
+            self._ollama_hint.setText("首次翻译时加载 1.3 GB 本地模型，空闲 4 分钟释放显存")
         elif is_ollama:
-            self._ollama_hint.setText("Ollama 无需 API Key；请确保服务已启动")
-        self._ollama_hint.setVisible(is_ollama or is_local)
+            self._ollama_hint.setText("使用本机 Ollama 服务，无需 API Key")
+        self._hint_row.setVisible(is_ollama or is_local)
 
         # 刷新按钮：仅对支持模型列表接口的服务显示
         self._refresh_btn.setVisible(needs_model and key in _REFRESHABLE)

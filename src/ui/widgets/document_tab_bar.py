@@ -15,7 +15,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QPoint, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QPoint, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QFontMetrics
 from PySide6.QtWidgets import (
     QFrame,
@@ -24,11 +24,13 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QToolButton,
     QWidget,
 )
 
 from src.ui.base.icon_factory import svg_icon
-from src.ui.base.theme import theme_manager
+from src.ui.base.components import set_flag
+from src.ui.base.theme import ICON_XS, theme_manager
 
 
 @dataclass
@@ -84,6 +86,7 @@ class _TabItem(QFrame):
         self._on_drag_start = on_drag_start
         self._press_pos = QPoint()
         self._drag_active = False
+        self.setObjectName("dsDocTab")   # 配色在全局 QSS，激活态用动态属性 active
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setAttribute(Qt.WidgetAttribute.WA_StyledBackground, True)
         self.setMouseTracking(True)
@@ -96,14 +99,14 @@ class _TabItem(QFrame):
         lay.setSpacing(2)
 
         self._label = QLabel(title)
-        self._label.setStyleSheet("background: transparent; border: none;")
+        self._label.setObjectName("dsDocTabLabel")
         lay.addWidget(self._label, stretch=1)
 
         self._close_btn = QPushButton()
-        self._close_btn.setFixedSize(16, 16)
+        self._close_btn.setObjectName("dsTabClose")
+        self._close_btn.setFixedSize(ICON_XS + 4, ICON_XS + 4)
         self._close_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self._close_btn.setToolTip("关闭标签页")
-        self._close_btn.setStyleSheet("background: transparent; border: none;")
         self._close_btn.clicked.connect(on_close)
         lay.addWidget(self._close_btn)
 
@@ -127,7 +130,7 @@ class _TabItem(QFrame):
 
     def refresh_close_icon(self) -> None:
         tp = theme_manager.palette
-        self._close_btn.setIcon(svg_icon("close", tp.text_secondary, 12))
+        self._close_btn.setIcon(svg_icon("close", tp.text_secondary, ICON_XS))
 
     def _elide(self) -> None:
         """按当前宽度省略标题。"""
@@ -171,7 +174,7 @@ class DocumentTabBar(QWidget):
 
     MIN_TAB_W = 100
     MAX_TAB_W = 240
-    BAR_HEIGHT = 30
+    BAR_HEIGHT = 32
     TAB_GAP = 4
     SCROLL_STEP = 140
 
@@ -199,11 +202,16 @@ class DocumentTabBar(QWidget):
         root.setSpacing(0)
 
         # 溢出滚动按钮（仅在标签过多时显示）
-        self._left_btn = QPushButton("‹")
-        self._right_btn = QPushButton("›")
-        for btn in (self._left_btn, self._right_btn):
+        self._left_btn = QToolButton()
+        self._right_btn = QToolButton()
+        for btn, tip in (
+            (self._left_btn, "向左滚动标签"),
+            (self._right_btn, "向右滚动标签"),
+        ):
+            btn.setObjectName("dsTabScrollBtn")
             btn.setFixedSize(20, self.BAR_HEIGHT)
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tip)
             btn.setVisible(False)
         self._left_btn.clicked.connect(lambda: self._scroll_by(-self.SCROLL_STEP))
         self._right_btn.clicked.connect(lambda: self._scroll_by(self.SCROLL_STEP))
@@ -275,10 +283,22 @@ class DocumentTabBar(QWidget):
             self._relayout()
 
     def refresh_theme(self) -> None:
-        """主题切换后重建关闭图标与标签样式。"""
+        """主题切换后重建关闭图标、滚动箭头与标签样式。"""
         for item in self._items:
             item.refresh_close_icon()
+        self._sync_scroll_icons()
         self._apply_styles()
+
+    def _sync_scroll_icons(self) -> None:
+        """溢出滚动按钮图标：取图标库 + 主题色，不用字符符号。"""
+        tp = theme_manager.palette
+        size = QSize(ICON_XS, ICON_XS)
+        for btn, name in (
+            (self._left_btn, "chevron-left"),
+            (self._right_btn, "chevron-right"),
+        ):
+            btn.setIcon(svg_icon(name, tp.text_secondary, ICON_XS))
+            btn.setIconSize(size)
 
     def count(self) -> int:
         return len(self._items)
@@ -565,22 +585,9 @@ class DocumentTabBar(QWidget):
         self._sync_scroll_buttons()
 
     def _apply_styles(self) -> None:
-        """按主题与激活状态刷新标签样式。"""
-        tp = theme_manager.palette
+        """按激活状态切动态属性；配色在全局 QSS（dsDocTab），这里不写字面样式。"""
         for i, it in enumerate(self._items):
-            active = i == self._active
-            bg = tp.canvas.name() if active else tp.surface.name()
-            fg = tp.accent.name() if active else tp.text_secondary.name()
-            it.setStyleSheet(
-                f"QFrame {{ background-color: {bg};"
-                f"border: 1px solid {tp.divider.name()};"
-                f"border-radius: 4px 4px 0 0; }}"
-                f"QFrame:hover {{ background-color: "
-                f"{tp.surface_hover.name() if not active else tp.canvas.name()}; }}"
-            )
-            it._label.setStyleSheet(
-                f"color: {fg}; font-size: 9pt; background: transparent; border: none;"
-            )
+            set_flag(it, "active", i == self._active)
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)

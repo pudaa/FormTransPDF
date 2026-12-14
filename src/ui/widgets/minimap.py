@@ -28,7 +28,7 @@ from PySide6.QtGui import (
 from PySide6.QtPdf import QPdfDocument
 from PySide6.QtWidgets import QGraphicsOpacityEffect, QWidget
 
-from src.ui.base.theme import theme_manager, ThemePalette, ThemeMode
+from src.ui.base.theme import RADIUS_LG, theme_manager, ThemePalette, ThemeMode
 
 
 # ═══════════════════════════════════════════════════════════
@@ -235,21 +235,20 @@ class MinimapPanel(QWidget):
         return theme_manager.palette
 
     def _panel_colors(self) -> dict:
-        """根据当前主题返回 minimap 配色"""
+        """按当前主题返回 minimap 配色 —— 全部取令牌，不写字面颜色。"""
         tp = self._tp
-        is_dark = tp.mode == ThemeMode.DARK
         return {
-            "bg": QColor(24, 24, 30, self._opacity_base) if is_dark
-                  else QColor(220, 212, 195, self._opacity_base),
-            "border": QColor(60, 60, 70, 140) if is_dark
-                      else QColor(180, 170, 155, 160),
+            # 浮层底：缩略图是白纸页面，面板必须与纸拉开一档才看得出边界
+            "bg": QColor(tp.canvas.red(), tp.canvas.green(), tp.canvas.blue(),
+                         self._opacity_base),
+            "border": QColor(tp.outline_strong.red(), tp.outline_strong.green(),
+                             tp.outline_strong.blue(), 200),
+            # 视口指示器：金只做「当前位置」一处签章，淡填充 + 1px 金边
             "viewport": QColor(tp.accent.red(), tp.accent.green(),
-                               tp.accent.blue(), 100),
-            "viewport_border": tp.accent.lighter(140),
-            "hover": QColor(255, 255, 255, 25) if is_dark
-                     else QColor(80, 60, 20, 30),
-            "page_shadow": QColor(0, 0, 0, 40) if is_dark
-                           else QColor(120, 100, 70, 30),
+                               tp.accent.blue(), 40),
+            "viewport_border": tp.accent,
+            "hover": QColor(tp.surface_hover.red(), tp.surface_hover.green(),
+                            tp.surface_hover.blue(), 90),
         }
 
     def _page_at_y(self, y: int) -> int:
@@ -300,16 +299,14 @@ class MinimapPanel(QWidget):
         c = self._panel_colors()
         w = self.width()
 
-        # 柔光背景 + 圆角
+        # 浮层面板：面板底色 + 1px 描边（§5.4 面板不投影，靠线与色分层）
         p.setPen(Qt.PenStyle.NoPen)
         p.setBrush(QBrush(c["bg"]))
-        p.drawRoundedRect(self.rect(), 6, 6)
+        p.drawRoundedRect(self.rect(), RADIUS_LG, RADIUS_LG)
 
-        # 内边框
-        pen = QPen(c["border"], 1)
-        p.setPen(pen)
+        p.setPen(QPen(c["border"], 1))
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), 6, 6)
+        p.drawRoundedRect(self.rect().adjusted(0, 0, -1, -1), RADIUS_LG, RADIUS_LG)
 
         # 缩略图（仅绘制可见区域）
         for i, pix in enumerate(self._page_pixmaps):
@@ -318,8 +315,6 @@ class MinimapPanel(QWidget):
                 continue
             px = (w - pix.width()) // 2
 
-            # 页阴影（微妙的深度暗示）
-            p.fillRect(px + 1, off + 1, pix.width(), pix.height(), c["page_shadow"])
             p.drawPixmap(px, off, pix)
 
             # 悬停发光
