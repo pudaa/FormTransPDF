@@ -29,10 +29,11 @@ def _add_doc(lib, path: Path, *, title: str, status: str = "none") -> int:
 
 
 def test_schema_v2_has_title_columns(lib):
-    assert library_db.SCHEMA_VERSION == 2
+    """标题译文列从 v2 起存在（版本号断言跟随 SCHEMA_VERSION，避免每升一级就改测试）。"""
+    assert library_db.SCHEMA_VERSION >= 2
     cols = {row["name"] for row in lib.conn.execute("PRAGMA table_info(documents)")}
     assert {"title_zh", "title_zh_source"} <= cols
-    assert library_db.schema_version(lib.conn) == 2
+    assert library_db.schema_version(lib.conn) == library_db.SCHEMA_VERSION
 
 
 def test_upgrade_from_v1_keeps_data(tmp_path):
@@ -51,7 +52,7 @@ def test_upgrade_from_v1_keeps_data(tmp_path):
 
     upgraded = library_db.Library(tmp_path / "legacy")
     try:
-        assert library_db.schema_version(upgraded.conn) == 2
+        assert library_db.schema_version(upgraded.conn) == library_db.SCHEMA_VERSION
         doc = upgraded.documents.get(1)
         assert doc is not None and doc.title == "旧标题"
         assert doc.title_zh == "" and doc.title_zh_source == ""
@@ -140,6 +141,76 @@ def test_translate_titles_survives_failures(lib):
     count = titles.translate_titles(lib, flaky, limit=10)
     assert count == 1
     assert lib.documents.get(second.id).title_zh.endswith("Second Paper")
+
+
+def test_schema_v3_fields_and_chain_upgrade(tmp_path):
+    """v1 老库直接升到最新版（逐级跑），新列存在且默认空串。"""
+    path = tmp_path / "legacy" / library_db.DB_FILENAME
+    conn = library_db.connect(path)
+    with library_db.transaction(conn):
+        for stmt in library_db._SCHEMA_V1:
+            conn.execute(stmt)
+        conn.execute("PRAGMA user_version = 1")
+    conn.execute(
+        "INSERT INTO documents(uid, title, created_at, updated_at)"
+        " VALUES('u1', '旧标题', 1.0, 1.0)"
+    )
+    conn.close()
+
+    lib2 = library_db.Library(tmp_path / "legacy")
+    try:
+        assert library_db.SCHEMA_VERSION == 3
+        assert library_db.schema_version(lib2.conn) == 3
+        cols = {r["name"] for r in lib2.conn.execute("PRAGMA table_info(documents)")}
+        assert {"publication", "doi", "abstract_note", "pages_range"} <= cols
+        doc = lib2.documents.get(1)
+        assert doc is not None and doc.title == "旧标题"
+        assert doc.publication == "" and doc.doi == ""
+        assert doc.abstract_note == "" and doc.pages_range == ""
+    finally:
+        lib2.close()
+
+
+def test_update_bibliographic_v3_fields(lib):
+    """期刊 / DOI / 摘要 / 期刊页码 能写入并幂等。"""
+    doc, _ = lib.documents.add_reference(title="Situated Cognition")
+    assert lib.documents.update_bibliographic(
+        doc.id,
+        publication="Educational Researcher",
+        doi="10.3102/0013189X018001032",
+        abstract_note="A theory of situated cognition.",
+        pages_range="32-42",
+    )
+    refreshed = lib.documents.get(doc.id)
+    assert refreshed.publication == "Educational Researcher"
+    assert refreshed.doi == "10.3102/0013189X018001032"
+    assert refreshed.abstract_note.startswith("A theory")
+    assert refreshed.pages_range == "32-42"
+    # 同内容再写一次不应更新（幂等）
+    assert not lib.documents.update_bibliographic(
+        doc.id,
+        publication="Educational Researcher",
+        doi="10.3102/0013189X018001032",
+        abstract_note="A theory of situated cognition.",
+        pages_range="32-42",
+    )
+
+
+def test_merge_meta_carries_v3_fields():
+    """Zotero 元数据里的出处/DOI/摘要/页码要透传进合并结果。"""
+    base = {"title": "Paper", "authors": "", "year": None, "title_zh": ""}
+    extra = {
+        "title": "Paper",
+        "publication": "现代远距离教育",
+        "doi": "10.13927/j.cnki.yuan.20250319.001",
+        "abstract_note": "摘要正文",
+        "pages_range": "1-18",
+    }
+    merged = zotero._merge_meta(base, extra)
+    assert merged["publication"] == "现代远距离教育"
+    assert merged["doi"].startswith("10.13927/")
+    assert merged["abstract_note"] == "摘要正文"
+    assert merged["pages_range"] == "1-18"
 
 
 def test_cover_renders_first_page(tmp_path, lib):

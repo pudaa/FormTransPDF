@@ -18,7 +18,7 @@ from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DB_FILENAME = "library.db"
 DOCUMENTS_DIRNAME = "documents"
 TRASH_DIRNAME = ".trash"
@@ -122,7 +122,23 @@ _SCHEMA_V2: tuple[str, ...] = (
     "ALTER TABLE documents ADD COLUMN title_zh_source TEXT NOT NULL DEFAULT ''",
 )
 
-_MIGRATIONS: dict[int, tuple[str, ...]] = {1: _SCHEMA_V1, 2: _SCHEMA_V2}
+# ── v3：书目详情（书架右侧「论文信息」面板用）─────────────────────────
+# publication  期刊/会议/出版社名（Zotero publicationTitle）
+# doi          DOI 标识
+# abstract_note 摘要原文
+# pages_range  期刊页码范围（如 "1-18"，与 PDF 页数无关）
+_SCHEMA_V3: tuple[str, ...] = (
+    "ALTER TABLE documents ADD COLUMN publication TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE documents ADD COLUMN doi TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE documents ADD COLUMN abstract_note TEXT NOT NULL DEFAULT ''",
+    "ALTER TABLE documents ADD COLUMN pages_range TEXT NOT NULL DEFAULT ''",
+)
+
+_MIGRATIONS: dict[int, tuple[str, ...]] = {
+    1: _SCHEMA_V1,
+    2: _SCHEMA_V2,
+    3: _SCHEMA_V3,
+}
 
 
 # ── 连接与初始化 ─────────────────────────────────────────────────────────

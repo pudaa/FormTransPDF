@@ -389,6 +389,10 @@ class DocumentRepository:
         year: int | None = None,
         title_zh: str | None = None,
         title_zh_source: str = "zotero",
+        publication: str | None = None,
+        doi: str | None = None,
+        abstract_note: str | None = None,
+        pages_range: str | None = None,
     ) -> bool:
         """补全书目信息（Zotero 元数据 / 文件名解析）。None 表示不改该字段。"""
         doc = self.get(doc_id)
@@ -401,18 +405,30 @@ class DocumentRepository:
         new_src = doc.title_zh_source if title_zh is None else (
             title_zh_source if new_zh else ""
         )
+        new_pub = doc.publication if publication is None else publication.strip()
+        new_doi = doc.doi if doi is None else doi.strip()
+        new_abs = doc.abstract_note if abstract_note is None else abstract_note.strip()
+        new_pages = doc.pages_range if pages_range is None else pages_range.strip()
         if (
             new_title == doc.title
             and new_authors == doc.authors
             and new_year == doc.year
             and new_zh == doc.title_zh
+            and new_pub == doc.publication
+            and new_doi == doc.doi
+            and new_abs == doc.abstract_note
+            and new_pages == doc.pages_range
         ):
             return False
         with transaction(self._lib.conn) as conn:
             conn.execute(
                 "UPDATE documents SET title=?, authors=?, year=?, title_zh=?,"
-                " title_zh_source=?, updated_at=? WHERE id=?",
-                (new_title, new_authors, new_year, new_zh, new_src, _now(), int(doc_id)),
+                " title_zh_source=?, publication=?, doi=?, abstract_note=?,"
+                " pages_range=?, updated_at=? WHERE id=?",
+                (
+                    new_title, new_authors, new_year, new_zh, new_src,
+                    new_pub, new_doi, new_abs, new_pages, _now(), int(doc_id),
+                ),
             )
         return True
 

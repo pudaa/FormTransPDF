@@ -174,12 +174,15 @@ def _merge_meta(base: dict, extra: dict | None) -> dict:
                 title_zh = title_zh or zotero_title
         elif not title_is_cjk:
             title = zotero_title
-    return {
+    merged = {
         "title": title,
         "authors": (extra.get("authors") or "").strip() or base.get("authors") or "",
         "year": extra.get("year") or base.get("year"),
         "title_zh": title_zh,
     }
+    for field in ("publication", "doi", "abstract_note", "pages_range"):
+        merged[field] = (extra.get(field) or "").strip() or (base.get(field) or "")
+    return merged
 
 
 def load_zotero_metadata(data_dir: Path) -> dict[str, dict]:
@@ -212,7 +215,9 @@ def load_zotero_metadata(data_dir: Path) -> dict[str, dict]:
             " FROM itemData d"
             " JOIN fields f ON f.fieldID = d.fieldID"
             " JOIN itemDataValues v ON v.valueID = d.valueID"
-            " WHERE f.fieldName IN ('title', 'date')"
+            " WHERE f.fieldName IN ("
+            "'title', 'date', 'publicationTitle', 'DOI', 'abstractNote', 'pages',"
+            "'conferenceName', 'publisher', 'university')"
         ):
             fields.setdefault(int(row["itemID"]), {})[str(row["name"])] = str(
                 row["value"] or ""
@@ -251,11 +256,22 @@ def load_zotero_metadata(data_dir: Path) -> dict[str, dict]:
         title = _clean_zotero_title(data.get("title") or "")
         date = (data.get("date") or "").strip()
         found = _YEAR_RE.search(date)
+        # 出处：期刊 > 会议 > 出版社 > 学位授予单位（Zotero 里三者互斥出现）
+        publication = (
+            (data.get("publicationTitle") or "").strip()
+            or (data.get("conferenceName") or "").strip()
+            or (data.get("publisher") or "").strip()
+            or (data.get("university") or "").strip()
+        )
         result[key] = {
             "title": title,
             "authors": "; ".join(creators.get(parent, [])[:8]),
             "year": int(found.group(0)) if found else None,
             "title_zh": title if title and _has_cjk(title) else "",
+            "publication": publication,
+            "doi": (data.get("DOI") or "").strip(),
+            "abstract_note": (data.get("abstractNote") or "").strip(),
+            "pages_range": (data.get("pages") or "").strip(),
         }
     logger.info("Zotero 元数据：读到 %d 个条目", len(result))
     return result
@@ -443,6 +459,10 @@ def backfill_metadata(library: Library, data_dir: Path | None = None) -> int:
             year=meta["year"] or None,
             title_zh=title_zh,
             title_zh_source="zotero" if (extra and meta["title_zh"]) else "filename",
+            publication=meta.get("publication") or None,
+            doi=meta.get("doi") or None,
+            abstract_note=meta.get("abstract_note") or None,
+            pages_range=meta.get("pages_range") or None,
         )
         if changed:
             updated += 1

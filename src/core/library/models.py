@@ -24,6 +24,10 @@ class Document:
     title: str
     title_zh: str = ""            # 标题译文（书架小字行）
     title_zh_source: str = ""     # zotero | engine | manual
+    publication: str = ""         # 期刊/会议/出版社（书架右侧信息面板）
+    doi: str = ""
+    abstract_note: str = ""       # 摘要原文（面板截断显示）
+    pages_range: str = ""         # 期刊页码范围，如 "1-18"
     authors: str = ""
     year: int | None = None
     source_name: str = ""
@@ -57,6 +61,10 @@ class Document:
             title=str(data["title"]),
             title_zh=str(data.get("title_zh") or ""),
             title_zh_source=str(data.get("title_zh_source") or ""),
+            publication=str(data.get("publication") or ""),
+            doi=str(data.get("doi") or ""),
+            abstract_note=str(data.get("abstract_note") or ""),
+            pages_range=str(data.get("pages_range") or ""),
             authors=str(data["authors"]),
             year=data["year"],
             source_name=str(data["source_name"]),
