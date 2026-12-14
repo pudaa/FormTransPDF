@@ -39,6 +39,7 @@ from src.ui.base.components import EmptyState, SearchField, refresh_theme_tree
 from src.ui.base.theme import (
     RADIUS_PILL,
     RADIUS_SM,
+    ROW_HEIGHT_LG,
     SPACE_MD,
     SPACE_SM,
     SPACE_XS,
@@ -60,7 +61,6 @@ _ROLE_META = Qt.ItemDataRole.UserRole + 2
 _ROLE_STATUS = Qt.ItemDataRole.UserRole + 3
 _ROLE_TONE = Qt.ItemDataRole.UserRole + 4
 
-ROW_HEIGHT = 54
 _PAD_X = SPACE_SM
 _PAD_Y = SPACE_SM
 
@@ -101,7 +101,8 @@ class _ShelfDelegate(QStyledItemDelegate):
     """书本行：标题（省略）+ 状态徽标 + 次要信息 + 底部细线。"""
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802 - Qt 命名
-        return QSize(0, ROW_HEIGHT)
+        # 行高统一取设计令牌（美术规范：书架行 56），不在组件里另立一个数
+        return QSize(0, ROW_HEIGHT_LG)
 
     def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
         tp = theme()
