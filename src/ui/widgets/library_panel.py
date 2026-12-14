@@ -17,7 +17,8 @@
   语义 *_muted 底 ＋ 28% 同色描边；组件库 StatusBadge 仍是胶囊（其它页面在用），
   书架行内自绘，取色与它同源；
 - 内容框：页头 / 筛选条 / 列表共用 CONTENT_MAX_WIDTH 的同一栏，避免文字横跨整屏；
-- 右侧 25%：固定宽 300 的「论文信息」面板（1px 竖线分隔、只读、不新增查询）；
+- 右侧 25%：固定宽 300 的「论文信息」面板（1px 竖线分隔、只读、不新增查询；
+  书目字段按重要性排「出处 → DOI → 摘要」，缺项整行不占位）；
 - 行分隔：hairline 的 subtle 档（同 Divider(tone="subtle") 的 140 alpha），末行无；
 - 选中 accent_soft ＋ 左缘 2px accent 金条；hover surface_hover；金只做签章（§3.2 铁律 3）。
 
@@ -162,6 +163,9 @@ _INFO_COVER_MAX_H = 168
 _INFO_TITLE_LINES = 3          # 英文标题最多 3 行 wordwrap
 _INFO_ZH_LINES = 2             # 标题译文最多 2 行
 _INFO_AUTHOR_LINES = 2         # 作者最多 2 行
+_INFO_CITE_LINES = 2           # 出处行（期刊 · 期刊页码）最多 2 行
+_INFO_DOI_LINES = 1            # DOI 单行：放不下就省略号，完整值进 tooltip
+_INFO_ABSTRACT_LINES = 4       # 摘要最多 4 行，超出末行省略，再长交给外层滚动
 
 # 行分隔线 = hairline 的 subtle 档：72px 行已有留白撑开，线只做弱提示，
 # 与 Divider(tone="subtle") 的 alpha 一致（组件库同一语义只有一种取值）。
@@ -559,6 +563,9 @@ class _TextBlock(QWidget):
     为什么不直接用 QLabel：QLabel 的 wordwrap 只能靠 maximumHeight 硬裁，超长标题
     会在第 3 行中间被切一刀，看起来像渲染事故；这里末行显式补省略号，「最多 N 行」
     才是排版语义。颜色按 palette 字段名在绘制时取，主题切换只需重绘。
+
+    tooltip_full=True 的块（长 DOI 这类没有空格可断的标识）需要悬停事件，只为在整行
+    放不下时把完整值交给 tooltip；其余块保持鼠标穿透，滚轮与点击照常交给外层滚动区。
     """
 
     def __init__(
@@ -569,6 +576,8 @@ class _TextBlock(QWidget):
         max_lines: int = 1,
         ratio: float = LINE_HEIGHT_SNUG,
         parent: QWidget | None = None,
+        *,
+        tooltip_full: bool = False,
     ) -> None:
         super().__init__(parent)
         self._font = create_body_font(size, weight)
@@ -576,10 +585,12 @@ class _TextBlock(QWidget):
         self._line_h = max(1, line_spacing(self._font, ratio))
         self._color_role = color_role
         self._max_lines = max(1, int(max_lines))
+        self._tooltip_full = bool(tooltip_full)
         self._text = ""
         self.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        if not self._tooltip_full:
+            self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
         self.hide()
 
     # ── 数据 ────────────────────────────────────────────────
@@ -588,6 +599,7 @@ class _TextBlock(QWidget):
         self._text = (text or "").strip()
         self.setVisible(bool(self._text))
         self._sync_height()
+        self._sync_tooltip()
         self.update()
 
     def text(self) -> str:
@@ -623,9 +635,19 @@ class _TextBlock(QWidget):
         if self.height() != height:
             self.setFixedHeight(height)
 
+    def _sync_tooltip(self) -> None:
+        """整行放不下才挂完整值提示：放得下不弹多余浮层，悬停也不干扰阅读。"""
+        if not self._tooltip_full:
+            return
+        overflow = bool(self._text) and self._fm.horizontalAdvance(self._text) > max(
+            1, self.width()
+        )
+        self.setToolTip(self._text if overflow else "")
+
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
         super().resizeEvent(event)
         self._sync_height()
+        self._sync_tooltip()
 
     # ── 绘制 ────────────────────────────────────────────────
 
@@ -775,6 +797,11 @@ class _DocumentInfoPanel(QWidget):
     数据来源只有列表行已有的 Document —— 不新增 SQL、不碰网络；封面走面板持有的
     同一个 CoverLoader 缓存。内容超高时整体在 QScrollArea 里滚动，内部不再嵌滚动条。
     空态只写一行事实（未选择 / 已选 N 篇），不写任何操作说明。
+
+    版面顺序按重要性自上而下：封面大图 → 英文标题 → 标题译文 → 作者 → 出处（期刊 ·
+    期刊页码）→ DOI → 年份·页数·读至 → 徽标 → 摘要（≤4 行）。v3 书目字段
+    （publication / doi / abstract_note / pages_range）缺项就整行不占位；PDF 页数取
+    page_count、期刊页码取 pages_range，两个来源不混用。
     """
 
     def __init__(self, parent: QWidget | None = None) -> None:
@@ -841,7 +868,33 @@ class _DocumentInfoPanel(QWidget):
             LINE_HEIGHT_SNUG,
             content,
         )
-        for widget in (self._title, self._zh, self._authors, self._meta):
+        # 出处（期刊 · 期刊页码）与 DOI 是 v3 书目字段：排在作者之后、年份·页数之前
+        self._cite = _TextBlock(
+            TYPE_META,
+            WEIGHT_REGULAR,
+            "text_secondary",
+            _INFO_CITE_LINES,
+            LINE_HEIGHT_SNUG,
+            content,
+        )
+        # DOI 没有空格可断 → 单行省略号截断，完整值只走 tooltip（不做成链接）
+        self._doi = _TextBlock(
+            TYPE_META,
+            WEIGHT_REGULAR,
+            "text_secondary",
+            _INFO_DOI_LINES,
+            LINE_HEIGHT_SNUG,
+            content,
+            tooltip_full=True,
+        )
+        for widget in (
+            self._title,
+            self._zh,
+            self._authors,
+            self._cite,
+            self._doi,
+            self._meta,
+        ):
             body.addWidget(widget)
 
         badge_row = QHBoxLayout()
@@ -851,10 +904,31 @@ class _DocumentInfoPanel(QWidget):
         badge_row.addWidget(self._badge, 0, Qt.AlignmentFlag.AlignLeft)
         badge_row.addStretch(1)
         body.addLayout(badge_row)
+
+        # 摘要固定收在最末：4 行封顶，再长也不撑爆面板（超高整体交给外层滚动）
+        self._abstract = _TextBlock(
+            TYPE_META,
+            WEIGHT_REGULAR,
+            "text_secondary",
+            _INFO_ABSTRACT_LINES,
+            LINE_HEIGHT_SNUG,
+            content,
+        )
+        body.addWidget(self._abstract)
         body.addStretch(1)
 
         self._scroll.setWidget(content)
-        self._detail = (self._cover, self._title, self._zh, self._authors, self._meta, self._badge)
+        self._detail = (
+            self._cover,
+            self._title,
+            self._zh,
+            self._authors,
+            self._cite,
+            self._doi,
+            self._meta,
+            self._badge,
+            self._abstract,
+        )
         self.show_placeholder(0)
 
     # ── 注入 ────────────────────────────────────────────────
@@ -876,8 +950,11 @@ class _DocumentInfoPanel(QWidget):
         self._title.set_text(doc.title or doc.source_name or "（未命名）")
         self._zh.set_text(doc.title_zh)
         self._authors.set_text(doc.authors)
+        self._cite.set_text(self._cite_line(doc))
+        self._doi.set_text(doc.doi)
         self._meta.set_text(self._meta_line(doc))
         self._badge.set_badge(status_text, tone)
+        self._abstract.set_text(doc.abstract_note)
         self.refresh_cover()
         self._scroll.verticalScrollBar().setValue(0)
 
@@ -900,6 +977,16 @@ class _DocumentInfoPanel(QWidget):
             else None
         )
         self._cover.set_pixmap(pixmap)
+
+    @staticmethod
+    def _cite_line(doc: Document) -> str:
+        """出处 = 期刊/会议/出版社 · 期刊页码，任一为空就少一段，都空则整行不占位。
+
+        期刊页码是 pages_range（如 "1-18"），**不是** PDF 页数；PDF 页数仍由
+        _meta_line 从 doc.page_count 给出，两者不同源也不合并。
+        """
+        bits = [bit for bit in (doc.publication.strip(), doc.pages_range.strip()) if bit]
+        return " · ".join(bits)
 
     @staticmethod
     def _meta_line(doc: Document) -> str:
