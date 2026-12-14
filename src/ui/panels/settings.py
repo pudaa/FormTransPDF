@@ -423,12 +423,17 @@ class SettingsPanel(QWidget):
             form_row("目标语言", self._lang_out_combo),
         ))
 
-        # ── 输出模式 ──
-        self._output_mode_combo = QComboBox()
-        self._output_mode_combo.addItem("双语对照（原文+译文双栏）", "dual")
+        # ── 输出模式：可见控件归位到设置窗口「阅读 › 译文展示」──────────
+        # 本面板只保留状态载体，不上屏：
+        #   1) 主窗口 _output_mode_config / _on_output_mode_changed 与历史流程都按
+        #      output_mode_combo 取当前值并监听 currentIndexChanged（公开接口，不能改名）；
+        #   2) 设置窗口「阅读」页的单选组通过 set_output_mode() 驱动它，
+        #      一变即落盘并触发主窗口重建查看器，无需重启。
+        self._output_mode_combo = QComboBox(self)
+        self._output_mode_combo.addItem("双语对照（原文 + 译文双栏）", "dual")
         self._output_mode_combo.addItem("纯译文（译文单栏）", "mono")
+        self._output_mode_combo.setVisible(False)
         self._output_mode_combo.currentIndexChanged.connect(self._auto_save)
-        root.addWidget(form_group("输出", form_row("输出模式", self._output_mode_combo)))
 
         root.addStretch(1)
 
@@ -541,6 +546,16 @@ class SettingsPanel(QWidget):
     @property
     def output_mode_combo(self) -> QComboBox:
         return self._output_mode_combo
+
+    def set_output_mode(self, mode: str) -> None:
+        """由设置窗口「阅读」页写入输出模式（"dual" | "mono"）。
+
+        故意不屏蔽 currentIndexChanged：主窗口靠它重建查看器、
+        历史流程靠它刷新状态，屏蔽了就会「改了配置但不生效」。
+        """
+        index = self._output_mode_combo.findData(str(mode))
+        if index >= 0 and index != self._output_mode_combo.currentIndex():
+            self._output_mode_combo.setCurrentIndex(index)
 
     def set_pdf_loaded(self, path: str, loaded: bool = True) -> None:
         self._translate_btn.setEnabled(loaded)

@@ -22,6 +22,7 @@ from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFrame,
     QHBoxLayout,
@@ -197,12 +198,16 @@ QLineEdit#settingsPath {{
 }}
 QLineEdit#settingsPath:focus {{ background: transparent; border: none; }}
 
-/* 下拉箭头：icons/chevron-down.svg（主题色），替代全局的方块箭头 */
+/* 下拉箭头：icons/chevron-down.svg（主题色），替代全局的方块箭头。
+   全局 QSS 用 border 三角形画箭头，属性会与本层 image 合并 ——
+   必须显式归零边框，否则三角形底板会留在 SVG 上方成为一条多余横杠。 */
 QComboBox::down-arrow {{
     image: url("{chevron}");
+    border: none;
     width: {ICON_MD}px;
     height: {ICON_MD}px;
     margin-right: {SPACE_XS}px;
+    margin-top: 0;
 }}
 QComboBox::drop-down {{ border: none; width: {SPACE_XL}px; }}
 
@@ -298,24 +303,51 @@ class _Page(QFrame):
 
 
 class _ReadingPage(_Page):
-    """阅读页：阅读连续性的开关。"""
+    """阅读页：译文展示 + 标题译文策略 + 阅读位置。
 
-    def __init__(self, parent: QWidget | None = None) -> None:
+    输出模式的真实状态载体仍归 SettingsPanel（主窗口按它取当前值、
+    按它的变化重建查看器），本页只承载可见控件：单选组一变就通过
+    set_output_mode() 驱动那个载体，所以改了立刻生效、不需要重启。
+    """
+
+    def __init__(self, panel: SettingsPanel, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._store = ConfigStore()
+        self._panel = panel
+
+        # ── 译文展示：输出模式（两个互斥选项）──
+        self._output_dual = QRadioButton("双语对照（原文 + 译文双栏）")
+        self._output_mono = QRadioButton("纯译文（译文单栏）")
+        self._output_group = QButtonGroup(self)
+        self._output_group.addButton(self._output_dual, 0)
+        self._output_group.addButton(self._output_mono, 1)
+
+        modes = QWidget()
+        modes.setObjectName("settingsControlLine")
+        modes_layout = QVBoxLayout(modes)
+        modes_layout.setContentsMargins(0, 0, 0, 0)
+        modes_layout.setSpacing(SPACE_XS)
+        modes_layout.addWidget(self._output_dual)
+        modes_layout.addWidget(self._output_mono)
+
+        # ── 标题译文策略 ──
+        self._title_mode = QComboBox()
+        for mode, label in (
+            ("off", "关闭"),
+            ("manual", "仅手动"),
+            ("done_only", "只补已译过的论文"),
+            ("auto", "随时自动补"),
+        ):
+            self._title_mode.addItem(label, mode)
 
         self._restore_session = QCheckBox("启动时恢复上次打开的文档")
-        self._restore_session.setChecked(self._store.get_bool("restore_session"))
-        self._restore_session.toggled.connect(
-            lambda on: self._save("restore_session", bool(on))
-        )
-
         self._restore_page = QCheckBox("打开文档时回到上次读到的那一页")
-        self._restore_page.setChecked(self._store.get_bool("restore_page"))
-        self._restore_page.toggled.connect(
-            lambda on: self._save("restore_page", bool(on))
-        )
 
+        self.body.addWidget(form_group("译文展示", form_row("输出模式", modes)))
+        self.body.addWidget(form_group(
+            "标题译文",
+            form_row("论文标题自动翻译", self._title_mode),
+        ))
         self.body.addWidget(form_group(
             "阅读位置",
             toggle_row(self._restore_session),
@@ -323,7 +355,71 @@ class _ReadingPage(_Page):
         ))
         self.body.addStretch(1)
 
-    def _save(self, key: str, value: bool) -> None:
+        # 先按配置回填、后接线：初始化阶段不落盘，也不惊动主窗口
+        self.sync_from_config()
+        self._restore_session.toggled.connect(
+            lambda on: self._save("restore_session", bool(on))
+        )
+        self._restore_page.toggled.connect(
+            lambda on: self._save("restore_page", bool(on))
+        )
+        self._output_dual.toggled.connect(self._on_output_dual_toggled)
+        self._title_mode.currentIndexChanged.connect(self._on_title_mode_changed)
+
+    # ── 输出模式 ────────────────────────────────────────────
+
+    def _on_output_dual_toggled(self, checked: bool) -> None:
+        """互斥组只有两个成员，监听其中一个即足以表达整组状态。"""
+        self._apply_output_mode("dual" if checked else "mono")
+
+    def _apply_output_mode(self, mode: str) -> None:
+        """立即落盘（set + sync），再驱动面板状态载体。
+
+        主窗口 _required_viewer_kind() 读 SettingsPanel.build_task().output_mode；
+        载体组合框一变，主窗口就重建查看器 —— 切换后无需重启。
+        """
+        store = ConfigStore()
+        store.set("output_mode", mode)
+        store.sync()
+        self._panel.set_output_mode(mode)
+
+    # ── 标题译文策略 ────────────────────────────────────────
+
+    def _on_title_mode_changed(self, _index: int) -> None:
+        mode = str(
+            self._title_mode.currentData() or default_for("title_translate_mode")
+        )
+        self._save("title_translate_mode", mode)
+
+    # ── 状态同步 ────────────────────────────────────────────
+
+    def sync_from_config(self) -> None:
+        """按配置回填控件（回填不算用户修改，故屏蔽信号）。"""
+        mode = self._store.get_str("output_mode") or default_for("output_mode")
+        target = self._output_mono if mode == "mono" else self._output_dual
+        if not target.isChecked():
+            target.blockSignals(True)
+            target.setChecked(True)
+            target.blockSignals(False)
+
+        title_mode = (
+            self._store.get_str("title_translate_mode")
+            or default_for("title_translate_mode")
+        )
+        index = self._title_mode.findData(title_mode)
+        if index >= 0 and index != self._title_mode.currentIndex():
+            self._title_mode.blockSignals(True)
+            self._title_mode.setCurrentIndex(index)
+            self._title_mode.blockSignals(False)
+
+        self._restore_session.setChecked(self._store.get_bool("restore_session"))
+        self._restore_page.setChecked(self._store.get_bool("restore_page"))
+
+    def refresh_theme(self) -> None:
+        self.sync_from_config()
+        self.update()
+
+    def _save(self, key: str, value: object) -> None:
         store = ConfigStore()
         store.set(key, value)
         store.sync()
@@ -625,7 +721,7 @@ class SettingsDialog(QDialog):
         body.addWidget(self._stack, 1)
         outer.addLayout(body, 1)
 
-        self._reading = _ReadingPage(self)
+        self._reading = _ReadingPage(panel, self)
         self._appearance = _AppearancePage(self)
         self._appearance.theme_requested.connect(self.theme_requested)
         self._tray_page = _TrayPage(self)
@@ -710,4 +806,5 @@ class SettingsDialog(QDialog):
     def showEvent(self, event) -> None:
         super().showEvent(event)
         self._appearance.sync_from_theme()
+        self._reading.sync_from_config()
         self._storage.refresh_stats()

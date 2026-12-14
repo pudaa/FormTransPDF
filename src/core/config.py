@@ -16,6 +16,9 @@ SETTINGS_APP = "FormTransPDF"
 # 动态键前缀：服务端模型列表缓存（model_cache_<translator>）
 MODEL_CACHE_PREFIX = "model_cache_"
 
+# 标题译文策略的全部合法取值（顺序即设置页建档顺序）
+TITLE_TRANSLATE_MODES: tuple[str, ...] = ("off", "manual", "done_only", "auto")
+
 DEFAULTS: dict[str, Any] = {
     "translator": "openai",
     "api_key": "",
@@ -25,6 +28,9 @@ DEFAULTS: dict[str, Any] = {
     "lang_out": "zh",
     "output_mode": "dual",
     "quick_translate_auto_popup": True,
+    # 标题译文策略（设置 › 阅读 › 论文标题自动翻译）
+    # off=关闭 / manual=仅手动 / done_only=只补已译过的论文 / auto=随时自动补（默认，保持旧行为）
+    "title_translate_mode": "auto",
     # 外观
     "theme": "light",              # light | dark
     # 阅读连续性
