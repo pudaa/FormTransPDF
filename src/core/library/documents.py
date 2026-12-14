@@ -314,8 +314,15 @@ class DocumentRepository:
         include_deleted: bool = False,
         limit: int = 200,
         offset: int = 0,
+        collection_id: int | None = None,
+        tag: str = "",
+        uncategorized: bool = False,
     ) -> list[Document]:
-        """书架列表查询（一次索引扫描，不再全量 stat 目录）。"""
+        """书架列表查询（一次索引扫描，不再全量 stat 目录）。
+
+        collection_id / tag / uncategorized 是 Zotero 分类筛选（v4）：
+        集合归属由 taxonomy.py 投影进 collection_documents / doc_tags。
+        """
         where: list[str] = []
         params: list[object] = []
         if not include_deleted:
@@ -330,6 +337,27 @@ class DocumentRepository:
         if starred is not None:
             where.append("starred = ?")
             params.append(int(starred))
+        if collection_id is not None:
+            # 集合本身 + 它的所有子集合（点父节点要能看到子节点的文档）
+            where.append(
+                "id IN (WITH RECURSIVE sub(zotero_id) AS ("
+                "  SELECT zotero_id FROM collections WHERE id = ?"
+                "  UNION ALL"
+                "  SELECT c.zotero_id FROM collections c"
+                "  JOIN sub s ON c.parent_zotero_id = s.zotero_id"
+                ") SELECT cd.doc_id FROM collection_documents cd"
+                "  JOIN collections c2 ON c2.id = cd.collection_id"
+                "  WHERE c2.zotero_id IN (SELECT zotero_id FROM sub))"
+            )
+            params.append(int(collection_id))
+        if tag:
+            where.append(
+                "id IN (SELECT dt.doc_id FROM doc_tags dt"
+                " JOIN tags t ON t.id = dt.tag_id WHERE t.name = ?)"
+            )
+            params.append(tag)
+        if uncategorized:
+            where.append("id NOT IN (SELECT doc_id FROM collection_documents)")
 
         # 默认排序的分层："最近在读" > "已译但没读" > "未译"，
         # 否则批量导入（Zotero 几百篇）会把已译的文档压到列表底部。

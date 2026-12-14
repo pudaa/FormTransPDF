@@ -277,6 +277,95 @@ def load_zotero_metadata(data_dir: Path) -> dict[str, dict]:
     return result
 
 
+def load_zotero_taxonomy(data_dir: Path | None = None) -> dict:
+    """只读 Zotero 库，取集合树与「附件 key → 集合 / 标签」映射。
+
+    返回
+        {
+          "collections": [{"zotero_id", "name", "parent"}],
+          "key_collections": {附件 key: [collectionID, ...]},
+          "key_tags": {附件 key: ["标签名", ...]},
+        }
+
+    注意：集合归属与标签挂在**父条目**（普通文献条目）上，不在附件条目上，
+    所以要用 itemAttachments.parentItemID 换算出 attachment key 对应的父条目。
+    读失败返回全空结构（书架退化到「无分类」）。
+    """
+    empty = {"collections": [], "key_collections": {}, "key_tags": {}}
+    root = Path(data_dir) if data_dir is not None else find_data_dir()
+    if root is None:
+        return empty
+    db_path = root / "zotero.sqlite"
+    if not db_path.is_file():
+        return empty
+    conn = None
+    try:
+        conn = sqlite3.connect(
+            f"file:{db_path.as_posix()}?mode=ro&immutable=1", uri=True, timeout=5.0
+        )
+        conn.row_factory = sqlite3.Row
+        collections = [
+            {
+                "zotero_id": int(row["collectionID"]),
+                "name": str(row["collectionName"] or ""),
+                "parent": (
+                    int(row["parentCollectionID"])
+                    if row["parentCollectionID"] is not None
+                    else None
+                ),
+            }
+            for row in conn.execute(
+                "SELECT collectionID, collectionName, parentCollectionID FROM collections"
+            )
+        ]
+        # 父条目 → 集合 / 标签
+        item_collections: dict[int, list[int]] = {}
+        for row in conn.execute("SELECT collectionID, itemID FROM collectionItems"):
+            item_collections.setdefault(int(row["itemID"]), []).append(
+                int(row["collectionID"])
+            )
+        item_tags: dict[int, list[str]] = {}
+        for row in conn.execute(
+            "SELECT it.itemID AS itemID, t.name AS name"
+            " FROM itemTags it JOIN tags t ON t.tagID = it.tagID"
+        ):
+            name = str(row["name"] or "").strip()
+            if name:
+                item_tags.setdefault(int(row["itemID"]), []).append(name)
+        # 附件 key → 父条目
+        attachments = conn.execute(
+            "SELECT ia.parentItemID AS parentItemID, it.key AS key"
+            " FROM itemAttachments ia JOIN items it ON it.itemID = ia.itemID"
+            " WHERE ia.parentItemID IS NOT NULL"
+        ).fetchall()
+    except Exception:  # noqa: BLE001 - 库被占用/结构差异都不该影响书架
+        logger.debug("读取 Zotero 集合/标签失败", exc_info=True)
+        return empty
+    finally:
+        if conn is not None:
+            conn.close()
+
+    key_collections: dict[str, list[int]] = {}
+    key_tags: dict[str, list[str]] = {}
+    for row in attachments:
+        key = str(row["key"] or "")
+        if not key:
+            continue
+        parent = int(row["parentItemID"])
+        key_collections[key] = item_collections.get(parent, [])
+        key_tags[key] = item_tags.get(parent, [])
+    return {
+        "collections": collections,
+        "key_collections": key_collections,
+        "key_tags": key_tags,
+    }
+
+
+def import_taxonomy(library: Library, data_dir: Path | None = None) -> dict[str, int]:
+    """把 Zotero 集合/标签同步进文档库（幂等）。"""
+    return library.taxonomy.sync_from_zotero(data_dir)
+
+
 def import_from_zotero(library: Library, data_dir: Path | None = None) -> ZoteroReport:
     """把 Zotero storage 下的 PDF 批量登记进文档库（幂等：按路径去重）。"""
     report = ZoteroReport()

@@ -18,7 +18,7 @@ from typing import Iterator
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DB_FILENAME = "library.db"
 DOCUMENTS_DIRNAME = "documents"
 TRASH_DIRNAME = ".trash"
@@ -134,10 +134,35 @@ _SCHEMA_V3: tuple[str, ...] = (
     "ALTER TABLE documents ADD COLUMN pages_range TEXT NOT NULL DEFAULT ''",
 )
 
+# ── v4：Zotero 集合（分类）体系 ───────────────────────────────────────
+# 书架原先只按「翻译状态」筛选；老大的 Zotero 有 60 个集合 / 485 个标签，
+# 不搬过来的话几百篇只能靠搜标题找。tags / doc_tags 在 v1 已存在，这里复用。
+_SCHEMA_V4: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS collections(
+        id INTEGER PRIMARY KEY,
+        zotero_id INTEGER NOT NULL UNIQUE,
+        name TEXT NOT NULL DEFAULT '',
+        parent_zotero_id INTEGER,
+        updated_at REAL NOT NULL DEFAULT 0
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS collection_documents(
+        collection_id INTEGER NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+        doc_id INTEGER NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+        PRIMARY KEY(collection_id, doc_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_coll_doc_doc ON collection_documents(doc_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ix_tags_name ON tags(name)",
+)
+
 _MIGRATIONS: dict[int, tuple[str, ...]] = {
     1: _SCHEMA_V1,
     2: _SCHEMA_V2,
     3: _SCHEMA_V3,
+    4: _SCHEMA_V4,
 }
 
 
@@ -215,6 +240,7 @@ class Library:
         self._translations = None
         self._session = None
         self._tasks = None
+        self._taxonomy = None
 
     # ── 访问器 ─────────────────────────────────────────────
     @property
@@ -262,6 +288,15 @@ class Library:
 
             self._tasks = TaskRepository(self)
         return self._tasks
+
+    @property
+    def taxonomy(self):
+        """Zotero 集合树 + 标签（书架侧栏筛选用）。"""
+        if self._taxonomy is None:
+            from .taxonomy import TaxonomyRepository
+
+            self._taxonomy = TaxonomyRepository(self)
+        return self._taxonomy
 
     def count_translated_documents(self) -> int:
         """有译文的文档数 —— 全应用唯一口径。

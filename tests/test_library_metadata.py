@@ -159,8 +159,8 @@ def test_schema_v3_fields_and_chain_upgrade(tmp_path):
 
     lib2 = library_db.Library(tmp_path / "legacy")
     try:
-        assert library_db.SCHEMA_VERSION == 3
-        assert library_db.schema_version(lib2.conn) == 3
+        assert library_db.SCHEMA_VERSION >= 3
+        assert library_db.schema_version(lib2.conn) == library_db.SCHEMA_VERSION
         cols = {r["name"] for r in lib2.conn.execute("PRAGMA table_info(documents)")}
         assert {"publication", "doi", "abstract_note", "pages_range"} <= cols
         doc = lib2.documents.get(1)

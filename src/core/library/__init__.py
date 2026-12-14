@@ -23,8 +23,11 @@ from .models import (
 from .rebuild import rebuild_from_disk
 from .covers import COVER_FILENAME, cover_path, ensure_cover
 from .tasks import ALL_STATUSES, Task, TaskRepository
+from .taxonomy import TaxonomyRepository, storage_key
 from .titles import needs_title_zh, pending_titles, translate_titles
 from .zotero import (
+    import_taxonomy,
+    load_zotero_taxonomy,
     ZoteroReport,
     find_data_dir,
     import_from_zotero,
@@ -68,6 +71,10 @@ __all__ = [
     "ensure_cover",
     "Task",
     "TaskRepository",
+    "TaxonomyRepository",
+    "storage_key",
+    "import_taxonomy",
+    "load_zotero_taxonomy",
     "ALL_STATUSES",
     "needs_title_zh",
     "pending_titles",
