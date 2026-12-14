@@ -125,6 +125,9 @@ class _TranslationFlowMixin:
             except Exception:
                 logger.debug("标记翻译中失败", exc_info=True)
 
+        # 任务记录：从这一刻起这次翻译在 tasks 表里有据可查（崩溃后标中断）
+        self._begin_task()
+
         asyncio.ensure_future(self._run_translate(task, self._translate_output_dir()))
 
     def _start_engine_load(self) -> None:
@@ -145,6 +148,8 @@ class _TranslationFlowMixin:
         logger.info("Translation engine ready")
         self._settings.set_status("翻译引擎就绪")
         self._set_engine_state("ready")
+        # 引擎能用了：后台补一批标题译文（书架的小字行）
+        self._translate_pending_titles()
         if self._pending_translate:
             self._pending_translate = False
             self._on_translate()
@@ -182,6 +187,7 @@ class _TranslationFlowMixin:
             self._progress.setVisible(False)
             # 任务中心：记录本篇结果（失败进清单，不阻塞后续）
             self._mark_batch_result(ok, error)
+            self._finish_task(ok, error)
             # 批量翻译：一篇结束（成功或失败）就排下一篇，避免队列卡死
             if getattr(self, "_batch_active", False):
                 from PySide6.QtCore import QTimer
@@ -266,6 +272,8 @@ class _TranslationFlowMixin:
 
         # 记录「源文件指纹 → 结果」映射，供后续重复提交复用检测
         self._record_translation(event)
+        # 这篇已经译完，顺手把它标题也译掉（书架立刻有中文名）
+        self._translate_active_title()
 
         # 根据用户选择决定展示哪个
         task = self._settings.build_task(str(self._current_pdf))

@@ -29,6 +29,7 @@ from src.ui.base.theme import SPACE_LG, SPACE_MD, SPACE_SM, SPACE_XS, elevation
 
 # 失败清单最多显示几条：再多用一行计数收口，避免面板无限长
 _MAX_FAILURES = 4
+_MAX_HISTORY = 5
 
 _ENGINE_STATES = {
     "idle": ("引擎未加载", "neutral"),
@@ -59,6 +60,41 @@ class _FailureRow(QWidget):
     def set_data(self, title: str, error: str) -> None:
         self._title.setText(title)
         self._error.setText(error)
+
+
+class _HistoryRow(QWidget):
+    """一条任务历史：文档名 + 状态（语义色只出现在状态小字上）。"""
+
+    _STATUS = {
+        "done": ("完成", "dsTaskOk"),
+        "failed": ("失败", "dsTaskFail"),
+        "interrupted": ("中断", "dsTaskWarn"),
+        "cancelled": ("已取消", "dsTaskMuted"),
+    }
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(SPACE_SM)
+
+        self._title = QLabel("")
+        self._title.setObjectName("dsTaskMeta")
+        row.addWidget(self._title, 1)
+
+        self._status = QLabel("")
+        self._status.setObjectName("dsTaskMuted")
+        row.addWidget(self._status, 0)
+
+    def set_data(self, title: str, status: str) -> None:
+        text, object_name = self._STATUS.get(status, ("", "dsTaskMuted"))
+        metrics = self._title.fontMetrics()
+        self._title.setText(metrics.elidedText(title, Qt.TextElideMode.ElideRight, 230))
+        self._status.setText(text)
+        if self._status.objectName() != object_name:
+            self._status.setObjectName(object_name)
+            self._status.style().unpolish(self._status)
+            self._status.style().polish(self._status)
 
 
 class TaskPanel(QFrame):
@@ -150,8 +186,29 @@ class TaskPanel(QFrame):
         self._fail_box.setVisible(False)
         col.addWidget(self._fail_box)
 
+        # ── 最近任务（完成/失败历史）────────────────────────
+        self._history_box = QWidget(self)
+        history = QVBoxLayout(self._history_box)
+        history.setContentsMargins(0, SPACE_SM, 0, 0)
+        history.setSpacing(SPACE_XS)
+
+        self._history_header = QLabel("最近")
+        self._history_header.setObjectName("dsTaskSubtitle")
+        history.addWidget(self._history_header)
+
+        self._history_rows: list[_HistoryRow] = []
+        for _ in range(_MAX_HISTORY):
+            row = _HistoryRow(self._history_box)
+            row.setVisible(False)
+            self._history_rows.append(row)
+            history.addWidget(row)
+
+        self._history_box.setVisible(False)
+        col.addWidget(self._history_box)
+
         self._has_queue = False
         self._has_failures = False
+        self._has_history = False
         self.hide()
 
     # ── 公开 API ────────────────────────────────────────────
@@ -224,6 +281,24 @@ class TaskPanel(QFrame):
         self._fail_box.setVisible(True)
         self._refresh_empty()
 
+    def set_history(self, items: list[dict]) -> None:
+        """最近任务历史：items = [{"title", "status", "error"}]。"""
+        total = len(items)
+        self._has_history = total > 0
+        if total == 0:
+            self._history_box.setVisible(False)
+            self._refresh_empty()
+            return
+        for i, row in enumerate(self._history_rows):
+            if i < min(total, _MAX_HISTORY):
+                item = items[i]
+                row.set_data(item.get("title", ""), item.get("status", ""))
+                row.setVisible(True)
+            else:
+                row.setVisible(False)
+        self._history_box.setVisible(True)
+        self._refresh_empty()
+
     def reset(self) -> None:
         """清空任务信息（不影响引擎状态）。"""
         self._has_queue = False
@@ -243,4 +318,6 @@ class TaskPanel(QFrame):
 
     def _refresh_empty(self) -> None:
         """空态只由显式状态决定：面板自身隐藏时 isVisible() 全为 False，不可依赖。"""
-        self._empty.setVisible(not (self._has_queue or self._has_failures))
+        self._empty.setVisible(
+            not (self._has_queue or self._has_failures or self._has_history)
+        )

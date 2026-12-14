@@ -48,7 +48,8 @@ from PySide6.QtWidgets import (
 from src.core.library import STATUS_DONE, open_library
 from src.core.library.migrate import migrate_once
 from src.core.library.zotero import import_once as import_zotero_once
-from src.core.library.zotero import relink_missing_sources
+from src.core.library.titles import needs_title_zh
+from src.core.library.zotero import backfill_metadata, relink_missing_sources
 from src.core.paths import output_dir
 from src.ui.services.signals import TranslationSignals
 from src.core.translation.engine import TranslationEngine
@@ -85,6 +86,7 @@ from src.ui.widgets.document_tab_bar import DocumentTab, DocumentTabBar, _adjust
 from src.ui.widgets.drop_zone import DropZone
 from src.ui.widgets.library_panel import LibraryPanel
 from src.ui.widgets.minimap import MinimapPanel
+from src.ui.services.title_worker import TitleWorker
 from src.ui.widgets.task_panel import TaskPanel
 from src.ui.widgets.switch import Switch
 
@@ -176,6 +178,7 @@ class MainWindow(
         # 任务中心：批量队列的可视状态（第几篇 / 剩几篇 / 失败清单）
         self._batch_items: list[dict] = []
         self._batch_failures: list[dict] = []
+        self._active_task_id = 0   # tasks 表里正在跑的那条记录
         self._engine_thread: threading.Thread | None = None
         self._engine_worker: _EngineLoader | None = None
         self._minimap: MinimapPanel | None = None  # 在 _build_ui 中创建
@@ -192,9 +195,16 @@ class MainWindow(
         self._setup_window_chrome()
         self._connect_signals()
         self._migrate_legacy_history()  # 旧版平铺输出一次性入库（幂等）
+        self._maintain_tasks()          # 上次崩溃残留的任务标记中断 + 清理过期历史
         self._reading_timer = QTimer(self)
         self._reading_timer.setSingleShot(True)
         self._reading_timer.timeout.connect(self._save_reading_state)
+
+        # 标题译文：引擎就绪后后台补一批，完成即刷新书架（不阻塞启动/阅读）
+        self._title_worker = TitleWorker(
+            self._library, self._title_profile, parent=self
+        )
+        self._title_worker.finished.connect(self._on_titles_translated)
 
         # 页码标签：滚动时 120ms 防抖刷新（只读统计，不进阅读态持久化）
         self._page_label_synced = False
@@ -1557,8 +1567,73 @@ class MainWindow(
         else:
             panel.reset()
         panel.set_failures(getattr(self, "_batch_failures", []))
-        if panel.isVisible():
+        panel.set_history(self._task_history())
+        if getattr(self, "_tasks_visible", False):
             self._position_task_panel()
+
+    # ── 任务记录（tasks 表）：崩溃后仍能看见做过什么 ──────────
+
+    def _begin_task(self) -> int:
+        """为这次翻译开一条任务记录（批量里每篇各一条）。"""
+        tab = self._active_doc_tab()
+        doc_id = int(getattr(tab, "doc_id", 0) or 0) if tab is not None else 0
+        self._active_task_id = 0
+        try:
+            task = self._library.tasks.create(doc_id or None, kind="translate", total=1)
+            self._library.tasks.set_status(task.id, "running")
+            self._active_task_id = int(task.id)
+        except Exception:  # noqa: BLE001 - 任务记录失败不影响翻译本身
+            logger.debug("创建任务记录失败", exc_info=True)
+        self._refresh_tasks()
+        return self._active_task_id
+
+    def _finish_task(self, ok: bool, error: str = "") -> None:
+        """结算当前任务（成功/失败都落库，失败原因留着可查）。"""
+        task_id = int(getattr(self, "_active_task_id", 0) or 0)
+        self._active_task_id = 0
+        if not task_id:
+            return
+        try:
+            self._library.tasks.set_progress(task_id, 1 if ok else 0, total=1)
+            self._library.tasks.set_status(
+                task_id,
+                "done" if ok else "failed",
+                error="" if ok else ((error or "翻译失败")[:200]),
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("结算任务记录失败", exc_info=True)
+        self._refresh_tasks()
+
+    def _maintain_tasks(self) -> None:
+        """启动整理：上次退出时还在跑的任务标记中断，30 天前的历史清掉。"""
+        try:
+            interrupted = self._library.tasks.mark_interrupted()
+            if interrupted:
+                logger.info("上次退出时有 %d 个翻译任务未完成，已标记中断", interrupted)
+            self._library.tasks.prune(days=30)
+        except Exception:  # noqa: BLE001 - 整理失败不该阻塞启动
+            logger.debug("整理任务表失败", exc_info=True)
+
+    def _task_history(self, limit: int = 5) -> list[dict]:
+        """最近完成/失败的任务（面板底部一行一条）。"""
+        try:
+            tasks = self._library.tasks.list_recent(limit=limit * 2)
+        except Exception:  # noqa: BLE001
+            return []
+        items: list[dict] = []
+        for task in tasks:
+            if task.status not in ("done", "failed", "interrupted", "cancelled"):
+                continue
+            items.append(
+                {
+                    "title": task.doc_title or task.doc_title_zh or f"任务 #{task.id}",
+                    "status": task.status,
+                    "error": task.error,
+                }
+            )
+            if len(items) >= limit:
+                break
+        return items
 
     def _set_engine_state(self, state: str, detail: str = "") -> None:
         """引擎状态（idle / loading / ready / failed）→ 任务中心。"""
@@ -1721,6 +1796,41 @@ class MainWindow(
         Qt_single = __import__("PySide6.QtCore", fromlist=["QTimer"]).QTimer
         Qt_single.singleShot(0, self._on_translate)
 
+    # ═══════════════════════════════════════════════════════════
+    # 标题译文（书架小字行）
+    # ═══════════════════════════════════════════════════════════
+
+    def _title_profile(self):
+        """标题翻译用的当前配置（取不到返回 None，调用方跳过）。"""
+        try:
+            return self._settings.translation_profile()
+        except Exception:  # noqa: BLE001 - 配置未就绪时静默跳过
+            return None
+
+    def _translate_pending_titles(self, limit: int = 24) -> None:
+        """后台补一批标题译文（引擎就绪后调用；已有任务在跑就跳过）。"""
+        worker = getattr(self, "_title_worker", None)
+        if worker is not None:
+            worker.start(limit=limit)
+
+    def _translate_active_title(self) -> None:
+        """单篇：翻译完成后立刻补这一篇的标题译文。"""
+        tab = self._active_doc_tab()
+        doc_id = int(getattr(tab, "doc_id", 0) or 0) if tab is not None else 0
+        if not doc_id:
+            return
+        doc = self._library.documents.get(doc_id)
+        if doc is None or not needs_title_zh(doc):
+            return
+        worker = getattr(self, "_title_worker", None)
+        if worker is not None:
+            worker.start(docs=[doc])
+
+    def _on_titles_translated(self, count: int) -> None:
+        """标题译文写完 → 刷新书架（列表直接读 DB）。"""
+        if count and hasattr(self, "_history"):
+            self._history.refresh()
+
     def _on_zotero_reimport(self) -> None:
         """从 Zotero 重新导入（只补新文档，不重复登记）。"""
         from src.core.library import zotero
@@ -1822,7 +1932,13 @@ class MainWindow(
             if relinked:
                 logger.info("重新关联源文件：%d 篇", relinked)
 
-            if (report is not None and report.imported) or relinked:
+            # 补书目信息：把「作者 - 年份 - 标题」拆开，并复用 Zotero 里已有的中文标题。
+            # import_once 只跑一次，历史记录拿不到元数据，所以每次启动都补（幂等）。
+            enriched = backfill_metadata(self._library)
+            if enriched:
+                logger.info("补全书目信息：%d 篇", enriched)
+
+            if (report is not None and report.imported) or relinked or enriched:
                 self._history.refresh()
         except Exception:
             logger.exception("Zotero 导入失败（不影响启动）")
