@@ -48,6 +48,7 @@ from PySide6.QtWidgets import (
 from src.core.library import open_library
 from src.core.library.migrate import migrate_once
 from src.core.library.zotero import import_once as import_zotero_once
+from src.core.library.zotero import relink_missing_sources
 from src.core.paths import output_dir
 from src.ui.services.signals import TranslationSignals
 from src.core.translation.engine import TranslationEngine
@@ -163,6 +164,8 @@ class MainWindow(
         # 跨 viewer 实例的文档会话共享池（布局 mono↔dual 重建时迁移，避免重新提取/翻译）
         self._rough_sessions: dict[str, dict] = {}
         self._quick_translate_dialog: QuickTranslateDialog | None = None
+        self._settings_dialog = None
+        self._translating_active = False
         self._icon_hovers: list = []  # IconHoverFilter 列表（主题切换时刷新）
         self._theme_icon_filter: IconHoverFilter | None = None
 
@@ -306,6 +309,11 @@ class MainWindow(
 
     def _build_ui(self) -> None:
         tp = self._tp
+
+        # 配置面板不再进侧栏：作为设置窗口的内容，主窗口只持有它的逻辑
+        self._settings = SettingsPanel()
+        self._settings.setVisible(False)
+
         central = QWidget()
         self.setCentralWidget(central)
         central.setStyleSheet(f"background-color: {tp.canvas.name()};")
@@ -355,6 +363,9 @@ class MainWindow(
         content_layout.addWidget(main_area, stretch=1) # 主内容区域
 
         root.addWidget(content, stretch=1)
+
+        # ── 底部状态条：状态文字 + 翻译进度（原来挤在侧栏里）──
+        root.addWidget(self._build_status_bar())
 
     def _create_minimap(self) -> None:
         """为当前 viewer 创建缩略图导航面板（viewer 重建后必须重新创建）。"""
@@ -417,28 +428,19 @@ class MainWindow(
         sidebar.setStyleSheet(f"QWidget#sidebar {{ background-color: {tp.background.name()}; }}")
 
         layout = QVBoxLayout(sidebar)
-        layout.setContentsMargins(12, 10, 12, 10)
-        layout.setSpacing(8)
+        layout.setContentsMargins(12, 8, 12, 10)
+        layout.setSpacing(6)
 
-        brand = QLabel("FormTransPDF")
+        # 书架标题（不写操作说明，靠标题与列表本身引导）
+        brand = QLabel("书架")
         brand.setObjectName("brandLabel")
-        brand.setStyleSheet(f"background: transparent;")
-        brand.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        brand.setStyleSheet(
+            f"color: {tp.text_primary.name()}; background: transparent;"
+            " font-size: 11pt; font-weight: 600;"
+        )
         layout.addWidget(brand)
 
-        # self._drop_zone = DropZone()
-        # self._drop_zone.setMinimumHeight(72)
-        # layout.addWidget(self._drop_zone)
-
-        self._settings = SettingsPanel()
-        layout.addWidget(self._settings)
-
-        # 进度条
-        self._progress = QProgressBar()
-        self._progress.setVisible(False)
-        layout.addWidget(self._progress)
-
-        # 设置区与历史区之间的分隔线（theme 切换时由 _refresh_theme 更新颜色）
+        # 标题与列表之间的细线（theme 切换时由 _refresh_theme 更新颜色）
         self._sidebar_divider = QFrame()
         self._sidebar_divider.setObjectName("sidebarDivider")
         self._sidebar_divider.setFrameShape(QFrame.Shape.HLine)
@@ -448,7 +450,7 @@ class MainWindow(
         )
         layout.addWidget(self._sidebar_divider)
 
-        # 历史记录
+        # 侧栏唯一常驻内容：书架
         self._history = LibraryPanel(self._library)
         layout.addWidget(self._history, stretch=1)
 
@@ -546,6 +548,19 @@ class MainWindow(
         )
         self._theme_btn.clicked.connect(self._on_toggle_theme)
         layout.addWidget(self._theme_btn)
+
+        # 主操作（配置已移出侧栏，动作必须留在手边）
+        self._open_btn, _ = self._make_tool_icon_btn("file", "打开 PDF", width=34)
+        layout.addWidget(self._open_btn)
+
+        self._translate_toolbar_btn, _ = self._make_tool_icon_btn(
+            "translate", "翻译当前文档", width=34
+        )
+        self._translate_toolbar_btn.setEnabled(False)
+        layout.addWidget(self._translate_toolbar_btn)
+
+        self._settings_btn, _ = self._make_tool_icon_btn("settings", "设置", width=34)
+        layout.addWidget(self._settings_btn)
 
         # 下载
         self._download_btn = QPushButton(" 下载译文")
@@ -663,7 +678,15 @@ class MainWindow(
             f"  color: {_contrast_text(tp.accent_press).name()};"
             f"}}"
         )
-        for btn in [self._toggle_btn, self._theme_btn, self._minimap_btn, self._translate_quick_btn]:
+        for btn in [
+            self._toggle_btn,
+            self._theme_btn,
+            self._minimap_btn,
+            self._translate_quick_btn,
+            self._open_btn,
+            self._translate_toolbar_btn,
+            self._settings_btn,
+        ]:
             btn.setStyleSheet(icon_btn_style)
         if hasattr(self, "_zoom_btns"):
             for btn in self._zoom_btns:
@@ -880,6 +903,7 @@ class MainWindow(
         )
         self._settings.set_status(f"文档: {tab.title}")
         self._sync_rough_ui()
+        self._sync_translate_btn()
         self._maybe_hint_resume_rough()
 
     def _maybe_hint_resume_rough(self) -> None:
@@ -936,6 +960,7 @@ class MainWindow(
         self._settings.set_pdf_loaded("", loaded=False)
         self._settings.set_status("就绪 — 请载入 PDF")
         self._sync_rough_ui()
+        self._sync_translate_btn()
 
     # ═══════════════════════════════════════════════════════════
     # 粗糙翻译（单按钮三态：原文 → 译文(开始/复用) → 原文）
@@ -1267,6 +1292,8 @@ class MainWindow(
             self._settings.refresh_theme()
         if hasattr(self, "_history"):
             self._history.refresh_theme()
+        if getattr(self, "_settings_dialog", None) is not None:
+            self._settings_dialog.refresh_theme()
 
     # ═══════════════════════════════════════════════════════════
     # 信号
@@ -1276,6 +1303,13 @@ class MainWindow(
         # self._drop_zone.pdf_dropped.connect(self._on_pdf_received)
         self._settings.select_btn.clicked.connect(self._on_select_file)
         self._settings.translate_btn.clicked.connect(self._on_translate)
+        # 工具栏主操作
+        self._open_btn.clicked.connect(self._on_select_file)
+        self._translate_toolbar_btn.clicked.connect(self._on_translate)
+        self._settings_btn.clicked.connect(self._open_settings_dialog)
+        # 面板状态 → 底部状态条（30 处 set_status 调用无需改动）
+        self._settings.status_changed.connect(self._on_status_text)
+        self._settings.translating_changed.connect(self._on_translating_changed)
         self._signals.progress.connect(self._on_progress)
         self._signals.finished.connect(self._on_finished)
         self._signals.error_occurred.connect(self._on_error)
@@ -1296,6 +1330,76 @@ class MainWindow(
     # ═══════════════════════════════════════════════════════════
     # PDF 加载
     # ═══════════════════════════════════════════════════════════
+
+    # ═══════════════════════════════════════════════════════════
+    # 状态条 / 设置窗口 / 主操作
+    # ═══════════════════════════════════════════════════════════
+
+    def _build_status_bar(self) -> QWidget:
+        """窗口底部状态条：状态文字 + 翻译进度。"""
+        tp = self._tp
+        bar = QWidget()
+        bar.setObjectName("statusBar")
+        bar.setFixedHeight(26)
+        bar.setStyleSheet(
+            f"QWidget#statusBar {{ background-color: {tp.background.name()};"
+            f" border-top: 1px solid {tp.divider.name()}; }}"
+        )
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(12, 0, 12, 0)
+        layout.setSpacing(10)
+
+        self._status_label = QLabel("就绪")
+        self._status_label.setStyleSheet(
+            f"color: {tp.text_secondary.name()}; background: transparent; font-size: 9pt;"
+        )
+        layout.addWidget(self._status_label, 1)
+
+        self._progress = QProgressBar()
+        self._progress.setFixedWidth(180)
+        self._progress.setFixedHeight(6)
+        self._progress.setTextVisible(False)
+        self._progress.setVisible(False)
+        layout.addWidget(self._progress)
+        return bar
+
+    def _on_status_text(self, text: str, is_error: bool = False) -> None:
+        """把设置面板的状态镜像到窗口底部状态条。"""
+        if not hasattr(self, "_status_label"):
+            return
+        tp = self._tp
+        color = getattr(tp, "ember", tp.text_secondary) if is_error else tp.text_secondary
+        self._status_label.setStyleSheet(
+            f"color: {color.name()}; background: transparent; font-size: 9pt;"
+        )
+        self._status_label.setText(text)
+
+    def _on_translating_changed(self, active: bool) -> None:
+        self._translating_active = bool(active)
+        self._sync_translate_btn()
+
+    def _sync_translate_btn(self) -> None:
+        """工具栏「翻译」按钮可用态：有源文件可译，且不在翻译中。"""
+        if not hasattr(self, "_translate_toolbar_btn"):
+            return
+        tab = self._active_doc_tab()
+        can = (
+            tab is not None
+            and bool(tab.source_pdf)
+            and getattr(tab, "has_source", True)
+            and not getattr(self, "_translating_active", False)
+        )
+        self._translate_toolbar_btn.setEnabled(can)
+
+    def _open_settings_dialog(self) -> None:
+        """打开设置窗口（非模态：调参时阅读器仍可用，配置即改即存）。"""
+        if getattr(self, "_settings_dialog", None) is None:
+            from src.ui.dialogs.settings_dialog import SettingsDialog
+
+            self._settings_dialog = SettingsDialog(self._settings, self)
+        self._settings_dialog.show()
+        self._settings_dialog.raise_()
+        self._settings_dialog.activateWindow()
 
     def _on_pdf_received(self, path: str) -> None:
         self._load_pdf(path)
@@ -1356,10 +1460,15 @@ class MainWindow(
         """
         try:
             report = import_zotero_once(self._library)
-            if report is None:
-                return
-            logger.info("Zotero 导入：%s", report.summary())
-            if report.imported:
+            if report is not None:
+                logger.info("Zotero 导入：%s", report.summary())
+
+            # Zotero 目录搬过家会让旧记录的绝对路径失效，按文件名补一次关联
+            relinked = relink_missing_sources(self._library)
+            if relinked:
+                logger.info("重新关联源文件：%d 篇", relinked)
+
+            if (report is not None and report.imported) or relinked:
                 self._history.refresh()
         except Exception:
             logger.exception("Zotero 导入失败（不影响启动）")

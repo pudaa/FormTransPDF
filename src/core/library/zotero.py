@@ -16,6 +16,8 @@ from __future__ import annotations
 import logging
 import os
 import re
+import time
+from difflib import SequenceMatcher
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -151,6 +153,112 @@ def import_from_zotero(library: Library, data_dir: Path | None = None) -> Zotero
     report.skipped = skipped
     logger.info("Zotero 导入：%s", report.summary())
     return report
+
+
+def _normalize(text: str) -> str:
+    """归一化文件名用于模糊比较：小写、去掉扩展名与所有非字母数字字符。"""
+    stem = text.strip()
+    lowered = stem.lower()
+    for suffix in (".pdf", ".pdf.pdf"):
+        if lowered.endswith(suffix):
+            stem = stem[: -len(suffix)]
+            lowered = stem.lower()
+            break
+    return "".join(ch for ch in lowered if ch.isalnum())
+
+
+def _is_our_output(name: str) -> bool:
+    """排除我们自己的译文产物（.zh.dual.pdf / .zh.mono.pdf 等）。"""
+    lowered = name.lower()
+    return ".zh." in lowered or lowered.startswith("rough")
+
+
+def _candidate_keys(name: str) -> list[str]:
+    """候选文件名可能带 Zotero 的「作者 - 年份 - 标题」前缀，且标题被截断，
+    所以除了整体归一化，还要拆出各段单独参与匹配。"""
+    keys = [_normalize(name)]
+    for part in name.rsplit(".pdf", 1)[0].split(" - "):
+        key = _normalize(part)
+        if len(key) >= 8:
+            keys.append(key)
+    return [k for k in keys if k]
+
+
+def _match_score(doc_key: str, cand_name: str) -> float:
+    """返回 0~1 的匹配分；0 表示不像。"""
+    best = 0.0
+    for cand_key in _candidate_keys(cand_name):
+        if doc_key.startswith(cand_key) or cand_key.startswith(doc_key):
+            # 前缀关系：短的一方至少 12 个字符才可信，避免「a」「the」这类误配
+            if min(len(doc_key), len(cand_key)) >= 12:
+                return 1.0
+        ratio = SequenceMatcher(None, doc_key, cand_key).ratio()
+        if ratio > best:
+            best = ratio
+    return best
+
+
+def _pick_candidate(doc_name: str, candidates: list[Path]) -> Path | None:
+    """在候选里挑最匹配的一个：优先同名，其次归一化后互为子串。"""
+    for pdf in candidates:
+        if pdf.name == doc_name:
+            return pdf
+
+    key = _normalize(doc_name)
+    if len(key) < 8:
+        return None
+
+    best: tuple[float, Path] | None = None
+    for pdf in candidates:
+        if _is_our_output(pdf.name):
+            continue
+        score = _match_score(key, pdf.name)
+        if score < 0.85:
+            continue
+        if best is None or score > best[0]:
+            best = (score, pdf)
+    return best[1] if best else None
+
+
+def relink_missing_sources(
+    library: Library, data_dir: Path | None = None
+) -> int:
+    """把"源文件丢失"的文档重新关联到 Zotero storage 里的 PDF。
+
+    典型场景：Zotero 数据目录整体搬过家（本机从 C:/Users/.../Zotero 搬到
+    D:/AppData/ZoteroData），旧记录里的绝对路径全部失效；而且 Zotero 入库时
+    会把文件重命名成「作者 - 年份 - 标题」，所以除了同名，还要能按归一化标题模糊匹配。
+    """
+    target = data_dir or find_data_dir()
+    if target is None:
+        return 0
+
+    candidates = iter_pdf_files(target)
+    if not candidates:
+        return 0
+
+    rows = library.conn.execute(
+        "SELECT id, source_name FROM documents"
+        " WHERE deleted_at IS NULL AND source_missing = 1 AND source_name <> ''"
+    ).fetchall()
+
+    relinked = 0
+    for row in rows:
+        doc_name = str(row["source_name"])
+        candidate = _pick_candidate(doc_name, candidates)
+        if candidate is None:
+            continue
+        with transaction(library.conn) as conn:
+            conn.execute(
+                "UPDATE documents SET source_path = ?, source_name = ?,"
+                " source_missing = 0, updated_at = ? WHERE id = ?",
+                (str(candidate), candidate.name, time.time(), int(row["id"])),
+            )
+        relinked += 1
+
+    if relinked:
+        logger.info("重新关联源文件：%d 篇", relinked)
+    return relinked
 
 
 def import_once(library: Library) -> ZoteroReport | None:

@@ -222,6 +222,10 @@ from src.ui.services.config_store import ConfigStore
 class SettingsPanel(QWidget):
     """翻译设置面板 — 支持持久化和模型下拉"""
 
+    # 状态栏与翻译态的对外通道：主窗口把 set_status/set_translating 镜像到窗口底部状态条
+    status_changed = Signal(str, bool)
+    translating_changed = Signal(bool)
+
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.setObjectName("settingsPanel")
@@ -448,11 +452,13 @@ class SettingsPanel(QWidget):
         self._lang_out_combo.setEnabled(not active)
         self._select_btn.setEnabled(not active)
         self._refresh_btn.setEnabled(not active)
+        self.translating_changed.emit(active)
 
     def set_status(self, text: str, is_error: bool = False) -> None:
         color = Colors.EMBER.name() if is_error else Colors.ASH.name()
         self._status_label.setStyleSheet(f"color: {color}; font-size: 10pt;")
         self._status_label.setText(text)
+        self.status_changed.emit(text, is_error)
 
     def refresh_theme(self) -> None:
         """主题切换后刷新操作按钮图标颜色"""

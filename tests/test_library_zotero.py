@@ -99,6 +99,68 @@ def test_import_once_respects_disable_flag(fake_zotero, monkeypatch):
         assert lib.documents.count() == 0
 
 
+def test_relink_missing_sources_by_filename(fake_zotero):
+    """Zotero 搬家后旧记录路径失效，但文件名对得上时应能自动重新关联。"""
+    with Library(fake_zotero.parent / "lib") as lib:
+        doc, _ = lib.documents.add_reference(
+            title="Brown - 1989 - Situated Cognition",
+            source_path="C:/Users/someone/Zotero/storage/OLD/Brown - 1989 - Situated Cognition.pdf",
+            source_name="Brown - 1989 - Situated Cognition.pdf",
+            status="done",
+        )
+        assert lib.documents.get(doc.id).source_missing is True
+
+        relinked = zotero.relink_missing_sources(lib, fake_zotero)
+        assert relinked == 1
+        refreshed = lib.documents.get(doc.id)
+        assert refreshed.source_missing is False
+        assert refreshed.source_path.endswith("Brown - 1989 - Situated Cognition.pdf")
+        assert str(fake_zotero) in refreshed.source_path
+
+
+def test_relink_matches_zotero_renamed_file(fake_zotero):
+    """Zotero 入库会重命名成「作者 - 年份 - 标题」，应按归一化标题模糊匹配。"""
+    with Library(fake_zotero.parent / "lib") as lib:
+        doc, _ = lib.documents.add_reference(
+            title="Situated Cognition",
+            source_path="C:/gone/Situated Cognition.pdf",
+            source_name="Situated Cognition.pdf",
+        )
+        assert zotero.relink_missing_sources(lib, fake_zotero) == 1
+        refreshed = lib.documents.get(doc.id)
+        assert refreshed.source_missing is False
+        assert "Brown - 1989 - Situated Cognition.pdf" in refreshed.source_path
+
+
+def test_relink_ignores_our_own_outputs(fake_zotero):
+    """不能把 .zh.dual.pdf 这类我们自己的产物当成源文件。"""
+    (fake_zotero / "storage" / "CCCC3333").mkdir(parents=True)
+    _make_pdf(
+        fake_zotero / "storage" / "CCCC3333" / "Situated Cognition.zh.dual.pdf"
+    )
+    with Library(fake_zotero.parent / "lib") as lib:
+        doc, _ = lib.documents.add_reference(
+            title="Situated Cognition",
+            source_path="C:/gone/Situated Cognition.pdf",
+            source_name="Situated Cognition.pdf",
+        )
+        zotero.relink_missing_sources(lib, fake_zotero)
+        refreshed = lib.documents.get(doc.id)
+        assert refreshed.source_missing is False
+        assert ".zh." not in refreshed.source_path
+
+
+def test_relink_skips_unmatched(fake_zotero):
+    with Library(fake_zotero.parent / "lib") as lib:
+        doc, _ = lib.documents.add_reference(
+            title="Unknown",
+            source_path="C:/gone/unknown.pdf",
+            source_name="unknown.pdf",
+        )
+        assert zotero.relink_missing_sources(lib, fake_zotero) == 0
+        assert lib.documents.get(doc.id).source_missing is True
+
+
 def test_zotero_doc_gets_fingerprint_on_open(fake_zotero, tmp_path):
     """Zotero 登记的文档没有指纹；真正打开时按路径认领并补指纹，不能产生第二条。"""
     with Library(fake_zotero.parent / "lib") as lib:
