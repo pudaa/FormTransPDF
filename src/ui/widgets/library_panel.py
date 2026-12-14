@@ -1,10 +1,15 @@
 """
-书架面板 —— 文档库的列表视图（替代旧的 output 目录扫描面板）。
+书架面板 —— 文档库列表（QStyledItemDelegate 自绘，449 行不建控件）。
 
-职责：把 documents 表渲染成可读列表，并把用户动作翻译成信号交给主窗口；
-本面板不直接打开 PDF、不碰 viewer。
+为什么用 delegate：早先每行塞一个 QWidget + StatusBadge（约 6 个控件/行），
+449 行 ≈ 2700 个控件，构造要 1.4s、输入搜索卡顿。改成纯绘制后是毫秒级。
 
-公开接口刻意与旧 HistoryPanel 对齐，便于主窗口平滑切换：
+视觉约定（全部取自设计系统，不自造样式）：
+- 搜索用 SearchField；空状态用 EmptyState；
+- 行内两级信息：标题（中等字重）+ 状态徽标（6px 圆点 + 胶囊）+ 次要信息；
+- 行间 1px 细线、hover 浅底、选中用面板色，不加边框块。
+
+公开接口与旧实现一致，主窗口无需改动：
     refresh() / refresh_theme() / find_by_hash(...) / 三个信号
 """
 
@@ -14,32 +19,57 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import Qt, Signal
+from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QFontMetrics, QPainter
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QComboBox,
     QHBoxLayout,
-    QLabel,
-    QLineEdit,
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QStyle,
+    QStyledItemDelegate,
     QVBoxLayout,
     QWidget,
 )
 
 from src.core.library import STATUS_DONE, STATUS_FAILED, STATUS_RUNNING, Library
-from src.ui.base.theme import theme_manager
+from src.ui.base.components import EmptyState, SearchField, refresh_theme_tree
+from src.ui.base.theme import (
+    RADIUS_PILL,
+    RADIUS_SM,
+    SPACE_MD,
+    SPACE_SM,
+    SPACE_XS,
+    TYPE_BODY_LG,
+    TYPE_META,
+    WEIGHT_MEDIUM,
+    WEIGHT_REGULAR,
+    alpha,
+    create_body_font,
+    hairline,
+)
+from src.ui.base.components import theme
 
 logger = logging.getLogger(__name__)
 
-_ROLE_DOC_ID = Qt.ItemDataRole.UserRole
+_ROLE_DOCID = Qt.ItemDataRole.UserRole
+_ROLE_TITLE = Qt.ItemDataRole.UserRole + 1
+_ROLE_META = Qt.ItemDataRole.UserRole + 2
+_ROLE_STATUS = Qt.ItemDataRole.UserRole + 3
+_ROLE_TONE = Qt.ItemDataRole.UserRole + 4
 
+ROW_HEIGHT = 54
+_PAD_X = SPACE_SM
+_PAD_Y = SPACE_SM
+
+# 状态 → (文案, 语义档)
 _STATUS_TEXT = {
-    "none": "未译",
-    STATUS_RUNNING: "翻译中",
-    STATUS_DONE: "已译",
-    STATUS_FAILED: "失败",
+    "none": ("未译", "neutral"),
+    STATUS_RUNNING: ("翻译中", "accent"),
+    STATUS_DONE: ("已译", "success"),
+    STATUS_FAILED: ("失败", "error"),
 }
 
 _FILTER_OPTIONS = (("全部", None), ("未译", "none"), ("已译", STATUS_DONE))
@@ -56,49 +86,100 @@ class LibraryEntry:
     source_path: str = ""
 
 
-class _RowWidget(QWidget):
-    """单行：标题 + 次要信息（状态/页数/进度），避免用字符符号当图标。"""
+def _tone_color(tone: str):
+    tp = theme()
+    return {
+        "success": tp.success,
+        "warning": tp.warning,
+        "error": tp.error,
+        "accent": tp.accent,
+        "neutral": tp.text_secondary,
+    }.get(tone, tp.text_secondary)
 
-    def __init__(self, title: str, meta: str, parent: QWidget | None = None) -> None:
-        super().__init__(parent)
-        tp = theme_manager.palette
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(2, 3, 2, 3)
-        layout.setSpacing(1)
 
-        self._full_title = title
-        self._title = QLabel(title)
-        self._title.setStyleSheet(
-            f"color: {tp.text_primary.name()}; background: transparent; font-size: 10pt;"
+class _ShelfDelegate(QStyledItemDelegate):
+    """书本行：标题（省略）+ 状态徽标 + 次要信息 + 底部细线。"""
+
+    def sizeHint(self, option, index) -> QSize:  # noqa: N802 - Qt 命名
+        return QSize(0, ROW_HEIGHT)
+
+    def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
+        tp = theme()
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+
+        rect = option.rect
+        selected = bool(option.state & QStyle.StateFlag.State_Selected)
+        hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
+        if selected or hovered:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(tp.surface_hover if hovered else tp.surface)
+            painter.drawRoundedRect(rect.adjusted(2, 1, -2, -1), RADIUS_SM, RADIUS_SM)
+
+        inner = rect.adjusted(_PAD_X, _PAD_Y, -_PAD_X, -_PAD_Y)
+        title = str(index.data(_ROLE_TITLE) or "")
+        meta = str(index.data(_ROLE_META) or "")
+        status = str(index.data(_ROLE_STATUS) or "")
+
+        title_font = create_body_font(TYPE_BODY_LG, WEIGHT_MEDIUM)
+        title_fm = QFontMetrics(title_font)
+        painter.setFont(title_font)
+        painter.setPen(tp.text_primary)
+        title_rect = QRect(inner.left(), inner.top(), inner.width(), title_fm.height())
+        painter.drawText(
+            title_rect,
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            title_fm.elidedText(title, Qt.TextElideMode.ElideRight, title_rect.width()),
         )
-        self._title.setTextFormat(Qt.TextFormat.PlainText)
-        self._title.setToolTip(title)   # 完整标题走 hover，列表里用省略号
-        layout.addWidget(self._title)
 
-        self._meta = QLabel(meta)
-        self._meta.setStyleSheet(
-            f"color: {tp.text_secondary.name()}; background: transparent; font-size: 9pt;"
+        meta_font = create_body_font(TYPE_META, WEIGHT_REGULAR)
+        fm = QFontMetrics(meta_font)
+        painter.setFont(meta_font)
+        badge_h = fm.height() + 2
+        badge_y = inner.bottom() - badge_h
+        badge_w = fm.horizontalAdvance(status) + SPACE_MD * 2 + 10
+        badge_rect = QRect(inner.left(), badge_y, badge_w, badge_h)
+
+        tone = _tone_color(str(index.data(_ROLE_TONE) or "neutral"))
+        # 胶囊：淡色底 + 同色淡描边，暗色主题下也能看出边界
+        painter.setPen(alpha(tone, 0.28))
+        painter.setBrush(alpha(tone, 0.18))
+        painter.drawRoundedRect(badge_rect, RADIUS_PILL, RADIUS_PILL)
+
+        painter.setBrush(tone)
+        painter.drawEllipse(badge_rect.left() + SPACE_SM, badge_rect.center().y() - 3, 6, 6)
+        painter.setPen(tone)
+        painter.drawText(
+            badge_rect.adjusted(SPACE_SM + 6 + SPACE_XS, 0, -SPACE_SM, 0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            status,
         )
-        layout.addWidget(self._meta)
-        self._elide(220)   # 构造时先按侧栏典型宽度省略一次，布局后会再按实际宽度刷新
 
-    def _elide(self, avail: int) -> None:
-        fm = self._title.fontMetrics()
-        self._title.setText(
-            fm.elidedText(self._full_title, Qt.TextElideMode.ElideRight, max(48, avail))
-        )
+        if meta:
+            meta_rect = QRect(
+                badge_rect.right() + SPACE_SM,
+                badge_y,
+                max(0, inner.right() - badge_rect.right() - SPACE_SM),
+                badge_h,
+            )
+            painter.setPen(tp.text_secondary)
+            painter.drawText(
+                meta_rect,
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                fm.elidedText(meta, Qt.TextElideMode.ElideRight, meta_rect.width()),
+            )
 
-    def resizeEvent(self, event) -> None:
-        """标题超宽时用省略号，避免半截汉字被硬裁。"""
-        super().resizeEvent(event)
-        self._elide(self.width() - 6)
+        painter.setPen(hairline(tp))
+        painter.drawLine(inner.left(), rect.bottom(), inner.right(), rect.bottom())
+        painter.restore()
 
 
 class LibraryPanel(QWidget):
     """书架：读 documents 表，双击打开，右键移入回收站。"""
 
     result_selected = Signal(int)        # doc_id
-    rough_selected = Signal(int)         # doc_id（仅有粗译缓存的文档也走同一入口）
+    rough_selected = Signal(int)         # doc_id
     about_to_delete = Signal(int)        # doc_id（删除前先释放 viewer 句柄）
 
     def __init__(self, library: Library, parent: QWidget | None = None) -> None:
@@ -106,106 +187,99 @@ class LibraryPanel(QWidget):
         self._lib = library
         self._query = ""
         self._status_filter: str | None = None
+
+        # 搜索防抖：449 行没必要每敲一个字都重建
+        self._search_timer = QTimer(self)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self.refresh)
+
         self._build_ui()
         self.refresh()
 
     # ── UI ─────────────────────────────────────────────────
 
     def _build_ui(self) -> None:
-        tp = theme_manager.palette
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, 4, 0, 0)
-        root.setSpacing(6)
+        root.setContentsMargins(0, SPACE_XS, 0, 0)
+        root.setSpacing(SPACE_SM)
 
         bar = QHBoxLayout()
-        bar.setSpacing(6)
-        self._search = QLineEdit()
-        self._search.setPlaceholderText("搜索标题或作者")
-        self._search.setClearButtonEnabled(True)
-        self._search.textChanged.connect(self._on_search_changed)
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.setSpacing(SPACE_XS)
+        self._search = SearchField("搜索标题或作者")
+        self._search.text_changed.connect(self._on_search_changed)
         bar.addWidget(self._search, 1)
 
         self._filter = QComboBox()
         for label, value in _FILTER_OPTIONS:
             self._filter.addItem(label, value)
+        self._filter.setFixedWidth(76)
         self._filter.currentIndexChanged.connect(self._on_filter_changed)
         bar.addWidget(self._filter)
         root.addLayout(bar)
 
         self._list = QListWidget()
+        self._list.setObjectName("dsShelfList")
+        self._list.setItemDelegate(_ShelfDelegate(self._list))
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self._list.setStyleSheet(
-            f"QListWidget {{ background: {tp.background.name()}; border: none;"
-            " outline: none; }"
-            f"QListWidget::item {{ border-bottom: 1px solid {tp.divider.name()}; }}"
-            f"QListWidget::item:selected {{ background: {tp.canvas.name()}; }}"
-        )
+        self._list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self._list.setUniformItemSizes(True)     # 行高固定 → 列表可做快速定位
+        self._list.setStyleSheet("QListWidget#dsShelfList { border: none; }")
         self._list.itemDoubleClicked.connect(self._on_item_activated)
         self._list.customContextMenuRequested.connect(self._on_context_menu)
         root.addWidget(self._list, 1)
 
-        self._empty = QLabel("书架还是空的 — 拖入 PDF 或点击「选择」")
-        self._empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._empty.setWordWrap(True)
-        self._empty.setStyleSheet(
-            f"color: {tp.text_secondary.name()}; background: transparent;"
-            " font-size: 9pt; padding: 12px;"
+        self._empty = EmptyState(
+            "shelf", "书架还是空的", "拖入 PDF，或点击工具栏的打开按钮"
         )
-        root.addWidget(self._empty)
+        self._empty.setVisible(False)
+        root.addWidget(self._empty, 1)
 
     # ── 数据 ───────────────────────────────────────────────
 
     def refresh(self) -> None:
-        """重新查询文档库并重建列表（一次索引扫描，不扫目录）。"""
+        """重新查询文档库并重建列表（一次索引扫描 + 一次 SQL，不扫目录）。"""
         docs = self._lib.documents.list(
             query=self._query, status=self._status_filter, sort="recent", limit=500
         )
+        done_ids = self._lib.translations.doc_ids_with_output()
+
+        self._list.setUpdatesEnabled(False)
         self._list.clear()
         for doc in docs:
-            artifacts = self._lib.translations.scan_artifacts(doc.id)
-            has_result = "dual" in artifacts or "mono" in artifacts
-            if has_result and doc.status != STATUS_DONE:
-                status_text = _STATUS_TEXT[STATUS_DONE]
-            else:
-                status_text = _STATUS_TEXT.get(doc.status, doc.status)
+            status_key = STATUS_DONE if doc.id in done_ids else doc.status
+            if status_key not in _STATUS_TEXT:
+                status_key = "none"
+            status_text, tone = _STATUS_TEXT[status_key]
 
-            bits = [status_text]
+            bits = []
             if doc.page_count:
                 bits.append(f"{doc.page_count} 页")
             if doc.last_page:
                 bits.append(f"读到第 {doc.last_page + 1} 页")
             if doc.source_missing:
                 bits.append("源文件丢失")
+            if doc.status == STATUS_FAILED:
+                bits.append("上次翻译失败")
 
             item = QListWidgetItem()
-            item.setData(_ROLE_DOC_ID, doc.id)
-            widget = _RowWidget(doc.title or doc.source_name or "（未命名）", " · ".join(bits))
-            item.setSizeHint(widget.sizeHint())
+            item.setData(_ROLE_DOCID, doc.id)
+            item.setData(_ROLE_TITLE, doc.title or doc.source_name or "（未命名）")
+            item.setData(_ROLE_META, " · ".join(bits))
+            item.setData(_ROLE_STATUS, status_text)
+            item.setData(_ROLE_TONE, tone)
+            item.setToolTip(str(item.data(_ROLE_TITLE)))
             self._list.addItem(item)
-            self._list.setItemWidget(item, widget)
+        self._list.setUpdatesEnabled(True)
 
         has_any = self._list.count() > 0
         self._list.setVisible(has_any)
         self._empty.setVisible(not has_any)
 
     def refresh_theme(self) -> None:
-        self._build_ui_refresh()
-
-    def _build_ui_refresh(self) -> None:
-        """主题切换：重建内部样式与行样式（列表内容一起刷新）。"""
-        tp = theme_manager.palette
-        self._list.setStyleSheet(
-            f"QListWidget {{ background: {tp.background.name()}; border: none;"
-            " outline: none; }"
-            f"QListWidget::item {{ border-bottom: 1px solid {tp.divider.name()}; }}"
-            f"QListWidget::item:selected {{ background: {tp.canvas.name()}; }}"
-        )
-        self._empty.setStyleSheet(
-            f"color: {tp.text_secondary.name()}; background: transparent;"
-            " font-size: 9pt; padding: 12px;"
-        )
-        self.refresh()
+        refresh_theme_tree(self)
+        self._list.viewport().update()
 
     def find_by_hash(self, content_hash: str, bytes_hash: str = "") -> LibraryEntry | None:
         """复用检测：按指纹找已登记文档，且必须真有译文产物。"""
@@ -227,7 +301,7 @@ class LibraryPanel(QWidget):
 
     def _on_search_changed(self, text: str) -> None:
         self._query = text.strip()
-        self.refresh()
+        self._search_timer.start(180)
 
     def _on_filter_changed(self, _index: int) -> None:
         self._status_filter = self._filter.currentData()
@@ -236,7 +310,7 @@ class LibraryPanel(QWidget):
     def _doc_id_at(self, item: QListWidgetItem | None) -> int:
         if item is None:
             return 0
-        return int(item.data(_ROLE_DOC_ID) or 0)
+        return int(item.data(_ROLE_DOCID) or 0)
 
     def _on_item_activated(self, item: QListWidgetItem) -> None:
         doc_id = self._doc_id_at(item)

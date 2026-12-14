@@ -144,6 +144,18 @@ class TranslationRepository:
                     break
         return found
 
+    def doc_ids_with_output(self, *, lang_out: str = "zh") -> set[int]:
+        """一次查出"有译文产物"的文档 id 集合。
+
+        列表页不能对每一行都 scan_artifacts（449 行 = 449 次目录遍历），
+        这里用一条 SQL 拿到集合，列表直接查表。
+        """
+        rows = self._lib.conn.execute(
+            "SELECT DISTINCT doc_id FROM translations WHERE status = 'done' AND lang_out = ?",
+            (lang_out,),
+        )
+        return {int(r[0]) for r in rows}
+
     def has_translation(self, doc_id: int) -> bool:
         found = self.scan_artifacts(doc_id)
         return KIND_DUAL in found or KIND_MONO in found
