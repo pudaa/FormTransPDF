@@ -1113,6 +1113,27 @@ QToolButton#dsToolbarBtn:checked {{
 }}
 QToolButton#dsToolbarBtn:disabled {{ color: {c.text_disabled.name()}; }}
 QToolButton#dsToolbarBtn::menu-indicator {{ image: none; width: 0; }}
+
+/* primary 角色：实心强调底（主行动，如「翻译」），文字用对比色 */
+QToolButton#dsToolbarBtn[role="primary"] {{
+    background: {c.accent.name()};
+    color: {c.text_inverse.name()};
+    border-color: {c.accent.name()};
+}}
+QToolButton#dsToolbarBtn[role="primary"]:hover {{
+    background: {c.accent_hover.name()};
+    border-color: {c.accent_hover.name()};
+    color: {c.text_inverse.name()};
+}}
+QToolButton#dsToolbarBtn[role="primary"]:pressed {{
+    background: {c.accent_press.name()};
+    border-color: {c.accent_press.name()};
+}}
+QToolButton#dsToolbarBtn[role="primary"]:disabled {{
+    background: {c.accent_muted.name()};
+    border-color: transparent;
+    color: {c.text_disabled.name()};
+}}
 """
 
 
