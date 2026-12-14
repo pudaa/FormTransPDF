@@ -164,8 +164,11 @@ SIDEBAR_WIDTH = 248
 # ── 行高（列表 / 表单）──────────────────────────────────────
 # 书架列表行是 F 型第三笔的锚点，高度由「主键 + 次要信息」两行决定。
 ROW_HEIGHT_SM = 32     # 设置项、侧栏导航行、标签页内行
-ROW_HEIGHT = 44        # 书架列表行（书名 + 作者/年份）
-ROW_HEIGHT_LG = 56     # 带封面缩略图的书架行
+ROW_HEIGHT = 44        # 紧凑单行（无封面、无译文的历史形态）
+ROW_HEIGHT_LG = 56     # 带封面缩略图的书架行（两行文字）
+# 书架定稿行高：上内距 8 + 封面 56 + 下内距 8。
+# 行内三行文字（书名 / 译文 / 元信息）由这一高度承载，全仓只允许这一个书架行高来源。
+ROW_HEIGHT_SHELF = 72
 
 # ── 动效时长（ms）───────────────────────────────────────────
 # 文档型应用禁止位移与缩放跳变，只允许颜色过渡；上限 200ms。
@@ -1231,6 +1234,28 @@ QLabel#dsStatusLabel {{
 QLabel#dsStatusError {{
     color: {c.error.name()};
     font-size: {TYPE_META}pt;
+    background: transparent;
+}}
+
+/* 任务历史行状态：语义色只出现在这行小字上（§3.2 铁律 6） */
+QLabel#dsTaskOk {{
+    font-size: {TYPE_MICRO}pt;
+    color: {c.success.name()};
+    background: transparent;
+}}
+QLabel#dsTaskFail {{
+    font-size: {TYPE_MICRO}pt;
+    color: {c.error.name()};
+    background: transparent;
+}}
+QLabel#dsTaskWarn {{
+    font-size: {TYPE_MICRO}pt;
+    color: {c.warning.name()};
+    background: transparent;
+}}
+QLabel#dsTaskMuted {{
+    font-size: {TYPE_MICRO}pt;
+    color: {c.text_disabled.name()};
     background: transparent;
 }}
 

@@ -6,11 +6,18 @@
 **行内不得改回每行一个控件**，行高固定才能走 setUniformItemSizes 的快速定位。
 
 视觉约定（美术方向 §6.1 书架行 / §7.1 第二笔，颜色与尺寸全部取 theme 令牌）：
-- 行高只有一个来源：ROW_HEIGHT_LG；书名左缘 x = SPACE_MD（12）；
-- 两行结构：书名 TYPE_BODY_LG/500/text_primary ＋ 作者·年份·页数 TYPE_META/text_secondary；
-- 右侧从右往左：状态徽标（高 18 / TYPE_MICRO / 500 / 胶囊，右缘对齐）← 页码（mono 数字）；
-- 行底 1px divider（末行无）；选中 accent_soft ＋ 左缘 2px accent 金条；hover surface_hover；
-- 第二笔：搜索框（宽 ≤ 320）＋ 状态分类（原生 QPushButton 分段）＋ 右端只读统计。
+- 行高只有一个来源：ROW_HEIGHT_SHELF（72 = 上内距 8 + 封面 56 + 下内距 8）；
+- 一行三行文字，**顶端对齐**（所有行书名同一 y，F 型左缘可纵向扫描）：书名
+  TYPE_BODY_LG/500/text_primary ＋ 标题译文 TYPE_META/400（淡于书名、实于元信息）＋
+  元信息 TYPE_META/text_secondary（作者 · 年份 · 页数，右侧 mono 页码）；
+  状态徽标与书名同行、右缘对齐；
+- 左侧封面 40x56：封面左缘 = 内容框左缘，书名左缘 = 封面右缘 + 12（§6.1 带封面行）；
+- 内容框：页头 / 筛选条 / 列表共用 CONTENT_MAX_WIDTH 的同一栏，避免文字横跨整屏；
+- 行分隔：hairline 的 subtle 档（同 Divider(tone="subtle") 的 140 alpha），末行无；
+- 选中 accent_soft ＋ 左缘 2px accent 金条；hover surface_hover；金只做签章（§3.2 铁律 3）。
+
+封面异步加载：paint 里**只读** CoverLoader.cover()，绝不碰 IO；未命中时由面板在
+refresh 后与滚动停手时按可见行范围批量 request()，就绪后只重绘视口。
 
 公开接口与旧实现一致，主窗口无需改动：
     refresh() / refresh_theme() / find_by_hash(...) / 三个信号
@@ -22,8 +29,8 @@ import logging
 from dataclasses import dataclass
 from pathlib import Path
 
-from PySide6.QtCore import QRect, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPen
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -60,10 +67,11 @@ from src.ui.base.theme import (
     ICON_SM,
     RADIUS_PILL,
     RADIUS_SM,
-    ROW_HEIGHT_LG,
+    ROW_HEIGHT_SHELF,
     SPACE_MD,
     SPACE_SM,
     SPACE_XS,
+    SPACE_XXL,
     SPACE_XXS,
     TYPE_BODY_LG,
     TYPE_META,
@@ -74,8 +82,10 @@ from src.ui.base.theme import (
     create_body_font,
     create_mono_font,
     hairline,
+    mix,
     rgba,
 )
+from src.ui.widgets.cover_loader import CoverLoader
 
 logger = logging.getLogger(__name__)
 
@@ -83,13 +93,48 @@ logger = logging.getLogger(__name__)
 # 实测约 3ms，合成一条后 refresh 回到基线水平
 _ROLE_ROW = Qt.ItemDataRole.UserRole
 
-# ── 行内几何（§6.1，全部为令牌或其派生） ────────────────────
-_ROW_PAD_X = SPACE_MD          # 书名左缘 x = 12
+# ── 内容框 ────────────────────────────────────────────────────
+# 书架是文档型界面：正文按「栏」排，不铺满整个窗口。页头、筛选条、列表行
+# 三处共用同一个内容框宽度，书名左缘与页头标题落在同一条 x 轴上（§7.1 第三笔）。
+CONTENT_MAX_WIDTH = 1120       # 内容框最大宽（1080~1150 区间，取居中值）
+
+
+def content_inset(total_width: int) -> int:
+    """内容框左右内缩量（px）。
+
+    内容框 = min(窗口宽 - 2xSPACE_XXL, CONTENT_MAX_WIDTH)，居中放置：
+    宽屏时两侧留白各占余额一半，窄屏时退化为 SPACE_XXL 的页边，文字永不贴边。
+    """
+    if total_width <= 0:
+        return SPACE_XXL
+    if total_width - 2 * SPACE_XXL >= CONTENT_MAX_WIDTH:
+        return (total_width - CONTENT_MAX_WIDTH) // 2
+    return SPACE_XXL
+
+
+# ── 行内几何（§6.1 带封面行，全部为令牌或其派生） ────────────
+# 行高只有一个来源：theme.ROW_HEIGHT_SHELF（8 + 56 + 8），本文件不再定义第二份
+_ROW_PAD_Y = SPACE_SM          # 行内上下内距 8
+_COVER_W = 40                  # §6.1 封面缩略 40x56
+_COVER_H = 56
+_COVER_GAP = SPACE_MD          # 书名左缘 = 封面右缘 + 12
+_LINE_GAP = SPACE_XXS          # 书名 / 译文名 / 元信息 三行间距 2
 _BADGE_H = 18                  # 状态徽标高（§6.1 唯一值）
 _BADGE_DOT = 6                 # 语义圆点，与 StatusBadge 组件一致
 _BAR_W = SPACE_XXS             # 选中行左缘金条 2px（§3.2 铁律 3）
 _SEARCH_MAX_W = 320            # §6.7 搜索框宽 ≤ 320
 _LIST_LIMIT = 500              # 书架一次取够（实测 449 篇）
+
+# 行分隔线 = hairline 的 subtle 档：72px 行已有留白撑开，线只做弱提示，
+# 与 Divider(tone="subtle") 的 alpha 一致（组件库同一语义只有一种取值）。
+_RULE_ALPHA = 140
+
+# 标题译文取 text_secondary → text_primary 的中间色：比书名淡、比元信息实
+_ZH_TINT = 0.45
+
+# 封面按「可见行范围」预取：上下各多备 3 行，滚动停手 150ms 后再批量排队
+_COVER_BUFFER_ROWS = 3
+_COVER_SCROLL_DELAY = 150
 
 # 状态 → (文案, 语义档)；档位与 StatusBadge 的 TONES 对齐
 _STATUS_TEXT = {
@@ -124,12 +169,36 @@ def _badge_colors(tone: str) -> tuple[QColor, QColor, QColor]:
     return mapping.get(tone, (tp.surface_hover, hairline(tp), tp.text_secondary))
 
 
+def _rule_color(tp) -> QColor:
+    """行分隔线：hairline 再压一档（subtle），保证亮/暗都只是弱提示。"""
+    return alpha(hairline(tp), _RULE_ALPHA / 255.0)
+
+
+def _zh_color(tp) -> QColor:
+    """标题译文色：书名（text_primary）与元信息（text_secondary）之间。"""
+    return mix(tp.text_secondary, tp.text_primary, _ZH_TINT)
+
+
+def _cover_source_rect(pixmap: QPixmap) -> QRect:
+    """封面等比铺满 40x56 的源矩形（按 cover 方式裁切，绝不拉伸变形）。"""
+    pw, ph = pixmap.width(), pixmap.height()
+    if pw <= 0 or ph <= 0:
+        return QRect(0, 0, 1, 1)
+    target = _COVER_W / _COVER_H
+    if pw / ph > target:                     # 源更宽 → 裁左右
+        w, h = int(round(ph * target)), ph
+    else:                                    # 源更高 → 裁上下
+        w, h = pw, int(round(pw / target))
+    return QRect(max(0, (pw - w) // 2), max(0, (ph - h) // 2), max(1, w), max(1, h))
+
+
 @dataclass(slots=True)
 class _RowData:
-    """一行书架的绘制数据（书名 / 次要信息 / 状态 / 页码）。"""
+    """一行书架的绘制数据（书名 / 译文名 / 元信息 / 状态 / 页码）。"""
 
     doc_id: int
     title: str
+    title_zh: str
     meta: str
     status: str
     tone: str
@@ -148,7 +217,7 @@ class LibraryEntry:
 
 
 class _ShelfDelegate(QStyledItemDelegate):
-    """书架行：书名 ＋ 次要信息 ＋ 页码 ＋ 状态徽标 ＋ 行底细线。"""
+    """书架行：封面 ＋ 书名/译文名/元信息 ＋ 页码 ＋ 状态徽标 ＋ 行底细线。"""
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -161,101 +230,203 @@ class _ShelfDelegate(QStyledItemDelegate):
         self._fm_meta = QFontMetrics(self._f_meta)
         self._fm_page = QFontMetrics(self._f_page)
         self._fm_badge = QFontMetrics(self._f_badge)
+        # 内容框内缩与封面缓存都由面板注入：delegate 只读，不做 IO、不算全局几何
+        self._inset = SPACE_XXL
+        self._cover_loader: CoverLoader | None = None
+
+    # ── 面板注入 ────────────────────────────────────────────
+
+    def set_content_inset(self, inset: int) -> None:
+        self._inset = max(0, int(inset))
+
+    def set_cover_loader(self, loader: CoverLoader) -> None:
+        self._cover_loader = loader
+
+    # ── Qt ──────────────────────────────────────────────────
 
     def sizeHint(self, option, index) -> QSize:  # noqa: N802 - Qt 命名
-        # 行高只有一个来源：ROW_HEIGHT_LG。不得在组件里另立第三个数。
-        return QSize(0, ROW_HEIGHT_LG)
+        # 行高只有一个来源：ROW_HEIGHT_SHELF。不得在组件里另立第二个数。
+        return QSize(0, ROW_HEIGHT_SHELF)
 
     def helpEvent(self, event, view, option, index) -> bool:  # noqa: N802 - Qt 命名
         """行级 Tooltip：整行可悬停，省掉 449 次逐项 setToolTip。"""
         row = index.data(_ROLE_ROW)
         if row is None or event is None or view is None:
             return super().helpEvent(event, view, option, index)
-        text = f"{row.title}\n{row.meta}" if row.meta else row.title
-        QToolTip.showText(event.globalPos(), text, view)
+        bits = [row.title]
+        if row.title_zh:
+            bits.append(row.title_zh)
+        if row.meta:
+            bits.append(row.meta)
+        QToolTip.showText(event.globalPos(), "\n".join(bits), view)
         return True
 
     # ── 绘制 ────────────────────────────────────────────────
 
     def paint(self, painter: QPainter, option, index) -> None:  # noqa: N802
         tp = theme()
+        row = index.data(_ROLE_ROW)
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
 
         rect = option.rect
+        # 滚动条占位要补回来：行右缘必须与页头 / 筛选条落在同一条内容框竖线上
+        gutter = 0
+        view = option.widget
+        if view is not None and view.viewport() is not None:
+            gutter = max(0, view.width() - view.viewport().width())
+        left = rect.left() + self._inset
+        right = rect.left() + rect.width() + gutter - self._inset
+        width = right - left
+        if row is None or width <= 0:
+            painter.restore()
+            return
+
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
 
         # 行底：选中 = accent_soft ＋ 左缘金条（§3.2 铁律 3：不做整块金底）；hover = surface_hover
         if selected:
-            painter.fillRect(rect, tp.accent_soft)
+            painter.fillRect(QRect(left, rect.top(), width, rect.height()), tp.accent_soft)
             painter.fillRect(
-                QRect(rect.left(), rect.top(), _BAR_W, rect.height()), tp.accent
+                QRect(left, rect.top(), _BAR_W, rect.height()), tp.accent
             )
         elif hovered:
-            painter.fillRect(rect, tp.surface_hover)
+            painter.fillRect(
+                QRect(left, rect.top(), width, rect.height()), tp.surface_hover
+            )
 
-        left = rect.left() + _ROW_PAD_X
-        right = rect.right() - _ROW_PAD_X
-        width = max(0, right - left)
+        # 封面：封面左缘 = 内容框左缘（§6.1 带封面行）
+        cover = QRect(left, rect.top() + _ROW_PAD_Y, _COVER_W, _COVER_H)
+        self._paint_cover(painter, cover, row.doc_id)
 
-        # 两行块在行内垂直居中：书名行 ＋ SPACE_XS ＋ 徽标行
-        title_h = self._fm_title.height()
-        block_h = title_h + SPACE_XS + _BADGE_H
-        top = rect.top() + max(SPACE_XS, (rect.height() - block_h) // 2)
-        line2_top = top + title_h + SPACE_XS
+        # 文字列：书名左缘 = 封面右缘 + 12
+        text_left = cover.right() + 1 + _COVER_GAP
+        text_w = right - text_left
+        if text_w <= 0:
+            painter.restore()
+            return
 
-        row = index.data(_ROLE_ROW)
-        title = row.title if row is not None else ""
-        if title and width > 0:
+        self._paint_text(painter, row, text_left, text_w, right, rect.top(), tp)
+
+        # 行分隔线（末行无）：与文字列同栏、只做弱提示
+        if index.row() < index.model().rowCount() - 1:
+            painter.fillRect(
+                QRect(text_left, rect.bottom(), text_w, HAIRLINE), _rule_color(tp)
+            )
+        painter.restore()
+
+    def _paint_text(
+        self,
+        painter: QPainter,
+        row: _RowData,
+        text_left: int,
+        text_w: int,
+        right: int,
+        row_top: int,
+        tp,
+    ) -> None:
+        """三行文字块**顶端对齐**：所有行的书名落在同一个 y，F 型左缘才可纵向扫描。
+
+        没有译文名 / 没有元信息时不占空行，下面的行自然上移；状态徽标始终与书名同行，
+        449 行的徽标因此落在同一条右缘竖线上，不会在空行里「浮动」。
+        """
+        h_title = self._fm_title.height()
+        h_line = self._fm_meta.height()
+        has_zh = bool(row.title_zh)
+        has_meta = bool(row.meta or row.progress)
+
+        # 书名基线固定 = 封面上缘（三行时 8 + 56 正好填满封面高度，不多不少）
+        top = row_top + _ROW_PAD_Y
+
+        # 状态徽标：右缘对齐、与书名同行
+        badge_w = min(self._badge_width(row.status), text_w)
+        badge_rect = QRect(
+            right - badge_w, top + (h_title - _BADGE_H) // 2, badge_w, _BADGE_H
+        )
+
+        # 第一行：书名（行内唯一主键，字重 500）；右缘让给徽标
+        title_w = max(0, badge_rect.left() - SPACE_SM - text_left)
+        if title_w > 0:
             painter.setFont(self._f_title)
             painter.setPen(tp.text_primary)
             painter.drawText(
-                QRect(left, top, width, title_h),
+                QRect(text_left, top, title_w, h_title),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                self._fm_title.elidedText(title, Qt.TextElideMode.ElideRight, width),
+                self._fm_title.elidedText(
+                    row.title, Qt.TextElideMode.ElideRight, title_w
+                ),
             )
+        self._paint_badge(painter, badge_rect, row.status, row.tone)
 
-        # 右侧自右向左排：徽标（右缘对齐）← 页码 ← 次要信息
-        status = row.status if row is not None else ""
-        tone = row.tone if row is not None else "neutral"
-        badge_w = self._badge_width(status)
-        badge_rect = QRect(right - badge_w, line2_top, badge_w, _BADGE_H)
-        self._paint_badge(painter, badge_rect, status, tone)
+        # 第二行：标题译文（只在真有译文时占位，不写「暂无译文」这类文案）
+        y = top + h_title + _LINE_GAP
+        if has_zh:
+            painter.setFont(self._f_meta)
+            painter.setPen(_zh_color(tp))
+            painter.drawText(
+                QRect(text_left, y, text_w, h_line),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                self._fm_meta.elidedText(
+                    row.title_zh, Qt.TextElideMode.ElideRight, text_w
+                ),
+            )
+            y += h_line + _LINE_GAP
 
-        meta_right = badge_rect.left() - SPACE_SM
-        progress = row.progress if row is not None else ""
-        if progress:
-            page_w = self._fm_page.horizontalAdvance(progress)
-            if meta_right - page_w >= left:
-                page_rect = QRect(meta_right - page_w, line2_top, page_w, _BADGE_H)
-                painter.setFont(self._f_page)
+        # 第三行：元信息（左）＋ 页码（mono，右对齐）
+        if has_meta:
+            meta_w = text_w
+            if row.progress:
+                page_w = self._fm_page.horizontalAdvance(row.progress)
+                if text_w - page_w > 0:
+                    painter.setFont(self._f_page)
+                    painter.setPen(tp.text_secondary)
+                    painter.drawText(
+                        QRect(text_left + text_w - page_w, y, page_w, h_line),
+                        Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                        row.progress,
+                    )
+                    meta_w = text_w - page_w - SPACE_SM
+            if row.meta and meta_w > 0:
+                painter.setFont(self._f_meta)
                 painter.setPen(tp.text_secondary)
                 painter.drawText(
-                    page_rect,
-                    Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                    progress,
+                    QRect(text_left, y, meta_w, h_line),
+                    Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                    self._fm_meta.elidedText(
+                        row.meta, Qt.TextElideMode.ElideRight, meta_w
+                    ),
                 )
-                meta_right = page_rect.left() - SPACE_SM
 
-        meta = row.meta if row is not None else ""
-        meta_w = max(0, meta_right - left)
-        if meta and meta_w > 0:
-            painter.setFont(self._f_meta)
-            painter.setPen(tp.text_secondary)
-            painter.drawText(
-                QRect(left, line2_top, meta_w, _BADGE_H),
-                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
-                self._fm_meta.elidedText(meta, Qt.TextElideMode.ElideRight, meta_w),
-            )
+    # ── 封面 ────────────────────────────────────────────────
 
-        # 行底 1px 细线（末行无）——与书名左缘同栏，不铺到窗口边缘
-        if index.row() < index.model().rowCount() - 1:
-            painter.fillRect(
-                QRect(left, rect.bottom(), width, HAIRLINE), hairline(tp)
-            )
-        painter.restore()
+    def _paint_cover(self, painter: QPainter, rect: QRect, doc_id: int) -> None:
+        """封面 40x56 / RADIUS_SM / 1px outline；没封面画纸片占位（不造假图、不用图标顶替）。"""
+        tp = theme()
+        shape = QRectF(rect)
+        path = QPainterPath()
+        path.addRoundedRect(shape, RADIUS_SM, RADIUS_SM)
+
+        pixmap = (
+            self._cover_loader.cover(doc_id)
+            if self._cover_loader is not None
+            else None
+        )
+        if pixmap is None or pixmap.isNull():
+            painter.fillPath(path, tp.surface_sunken)
+        else:
+            painter.save()
+            painter.setClipPath(path)
+            painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, True)
+            painter.drawPixmap(rect, pixmap, _cover_source_rect(pixmap))
+            painter.restore()
+
+        # 描边落在半像素上，1px 线才是实线而不是两行灰边
+        stroke = QRectF(rect).adjusted(0.5, 0.5, -0.5, -0.5)
+        painter.setPen(QPen(tp.outline, HAIRLINE))
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.drawRoundedRect(stroke, RADIUS_SM, RADIUS_SM)
 
     # ── 徽标 ────────────────────────────────────────────────
 
@@ -392,11 +563,24 @@ class LibraryPanel(QWidget):
         self._total = 0
         self._shown = 0
         self._theme_refreshing = False
+        self._inset = content_inset(0)
+        self._bar_layout: QHBoxLayout | None = None
+        # 列表下标 → (doc_id, uid, source_path)：封面按可见行批量请求时用，避免 QVariant 往返
+        self._doc_refs: list[tuple[int, str, str]] = []
+
+        # 封面异步加载器由面板自己持有：paint 只读缓存，线程池与 IO 都在这里
+        self._covers = CoverLoader(library, self)
+        self._covers.cover_ready.connect(self._on_cover_ready)
 
         # 搜索防抖：449 行没必要每敲一个字都重建
         self._search_timer = QTimer(self)
         self._search_timer.setSingleShot(True)
         self._search_timer.timeout.connect(self.refresh)
+
+        # 滚动停手后再批量请求封面，滚动过程中不排队
+        self._cover_timer = QTimer(self)
+        self._cover_timer.setSingleShot(True)
+        self._cover_timer.timeout.connect(self._request_visible_covers)
 
         self._build_ui()
         self.refresh()
@@ -405,13 +589,14 @@ class LibraryPanel(QWidget):
 
     def _build_ui(self) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(0, SPACE_SM, 0, 0)
+        root.setContentsMargins(0, SPACE_MD, 0, SPACE_SM)
         root.setSpacing(SPACE_SM)
 
         # ── 第二笔：左 75% 搜索＋状态分类，右 25% 只读统计（§7.1）──
         bar = QHBoxLayout()
-        bar.setContentsMargins(SPACE_MD, 0, SPACE_MD, 0)
+        bar.setContentsMargins(self._inset, 0, self._inset, 0)
         bar.setSpacing(SPACE_SM)
+        self._bar_layout = bar
 
         self._search = SearchField("搜索标题或作者")
         self._search.setMaximumWidth(_SEARCH_MAX_W)
@@ -434,9 +619,13 @@ class LibraryPanel(QWidget):
         root.addLayout(bar)
 
         # ── 第三笔：列表（左缘纵向滑读，行由 delegate 自绘）──
+        self._delegate = _ShelfDelegate(self)
+        self._delegate.set_cover_loader(self._covers)
+        self._delegate.set_content_inset(self._inset)
+
         self._list = QListWidget(self)
         self._list.setObjectName("dsShelfList")
-        self._list.setItemDelegate(_ShelfDelegate(self._list))
+        self._list.setItemDelegate(self._delegate)
         # 支持 Ctrl/Shift 多选：批量翻译要用
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -447,6 +636,7 @@ class LibraryPanel(QWidget):
         self._list.itemDoubleClicked.connect(self._on_item_activated)
         self._list.customContextMenuRequested.connect(self._on_context_menu)
         self._list.itemSelectionChanged.connect(self._on_selection_changed)
+        self._list.verticalScrollBar().valueChanged.connect(self._on_scrolled)
         root.addWidget(self._list, 1)
 
         self._empty = EmptyState("shelf", "书架还是空的")
@@ -457,6 +647,33 @@ class LibraryPanel(QWidget):
 
     def _apply_style(self) -> None:
         self.setStyleSheet(_panel_qss(theme()))
+
+    # ── 内容框（页头 / 筛选条 / 列表共用同一栏）─────────────
+
+    def resizeEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        super().resizeEvent(event)
+        self._sync_content_frame()
+
+    def showEvent(self, event) -> None:  # noqa: N802 - Qt 命名
+        """首次可见才有视口高度：此时才按可见行排队封面。
+
+        __init__ 里的 refresh() 发生在窗口显示之前（视口高度为 0），如果只在那里
+        排队，首屏封面永远不会加载 —— 这里补上「显示后」这一次。
+        """
+        super().showEvent(event)
+        QTimer.singleShot(0, self._request_visible_covers)
+
+    def _sync_content_frame(self) -> None:
+        if self._bar_layout is None:      # 构造尚未完成
+            return
+        inset = content_inset(self.width())
+        if inset != self._inset:
+            self._inset = inset
+            self._bar_layout.setContentsMargins(inset, 0, inset, 0)
+            self._delegate.set_content_inset(inset)
+            self._list.viewport().update()
+        # 尺寸变化会改变可见行范围：每次都重新排队一次封面（已缓存的直接跳过）
+        QTimer.singleShot(0, self._request_visible_covers)
 
     # ── 数据 ───────────────────────────────────────────────
 
@@ -485,6 +702,7 @@ class LibraryPanel(QWidget):
 
         self._list.setUpdatesEnabled(False)
         self._list.clear()
+        refs: list[tuple[int, str, str]] = []
         for doc, status_key in visible:
             status_text, tone = _STATUS_TEXT[status_key]
             item = QListWidgetItem()
@@ -493,6 +711,7 @@ class LibraryPanel(QWidget):
                 _RowData(
                     doc_id=doc.id,
                     title=doc.title or doc.source_name or "（未命名）",
+                    title_zh=doc.title_zh,
                     meta=self._meta_text(doc),
                     status=status_text,
                     tone=tone,
@@ -500,6 +719,8 @@ class LibraryPanel(QWidget):
                 ),
             )
             self._list.addItem(item)
+            refs.append((doc.id, doc.uid, doc.source_path))
+        self._doc_refs = refs
         self._list.setUpdatesEnabled(True)
 
         has_rows = self._list.count() > 0
@@ -510,9 +731,13 @@ class LibraryPanel(QWidget):
         self._empty.set_title("书架还是空的" if self._total == 0 else "没有匹配的文档")
         self._update_stats()
 
+        # 可见行封面排队（等列表完成布局后再取可见范围）
+        if has_rows:
+            QTimer.singleShot(0, self._request_visible_covers)
+
     @staticmethod
     def _meta_text(doc: Document) -> str:
-        """第二行：作者 · 年份 · 页数（§6.1）。缺字段就少一项，不补占位文字。"""
+        """第三行：作者 · 年份 · 页数（§6.1）。缺字段就少一项，不补占位文字。"""
         bits: list[str] = []
         if doc.authors:
             bits.append(doc.authors)
@@ -551,6 +776,33 @@ class LibraryPanel(QWidget):
             self._list.viewport().update()
         finally:
             self._theme_refreshing = False
+
+    # ── 封面 ───────────────────────────────────────────────
+
+    def _on_scrolled(self, _value: int) -> None:
+        """滚动中不排队，停手 _COVER_SCROLL_DELAY 后再按新的可见范围请求。"""
+        self._cover_timer.start(_COVER_SCROLL_DELAY)
+
+    def _request_visible_covers(self) -> None:
+        """只给「可见行 ± 缓冲」排队渲染——449 篇不一次性铺开线程池。"""
+        if not self._doc_refs:
+            return
+        view = self._list.viewport().rect()
+        if view.height() <= 0:
+            return
+        first = self._list.indexAt(QPoint(view.left(), view.top()))
+        last = self._list.indexAt(QPoint(view.left(), view.bottom() - 1))
+        start = (first.row() if first.isValid() else 0) - _COVER_BUFFER_ROWS
+        end = (last.row() if last.isValid() else len(self._doc_refs) - 1) + _COVER_BUFFER_ROWS
+        start = max(0, start)
+        end = min(len(self._doc_refs) - 1, end)
+        for index in range(start, end + 1):
+            doc_id, uid, source_path = self._doc_refs[index]
+            self._covers.request(doc_id, uid, source_path)
+
+    def _on_cover_ready(self, _doc_id: int) -> None:
+        """封面就绪只重绘视口：delegate 下一帧自然命中缓存。"""
+        self._list.viewport().update()
 
     def selected_doc_ids(self) -> list[int]:
         """当前选中的文档 id（可多选）。"""
