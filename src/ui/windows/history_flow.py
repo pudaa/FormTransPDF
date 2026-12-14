@@ -124,6 +124,8 @@ class _HistoryFlowMixin:
 
     def _restore_reading_position(self, page: int) -> None:
         """回到上次阅读页（0 基；0 表示从头开始，不必跳转）。"""
+        if getattr(self, "_suppress_page_restore", False):
+            return
         if page and page > 0:
             try:
                 self._viewer.goto_page(page)

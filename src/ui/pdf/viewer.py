@@ -604,6 +604,13 @@ class PDFViewerCore(QWidget):
         nav = self._pdf_view.pageNavigator()
         nav.jump(page_number, nav.currentLocation())
 
+    def current_page(self) -> int:
+        """当前页（0 基）。阅读位置持久化用。"""
+        try:
+            return int(self._pdf_view.pageNavigator().currentPage())
+        except Exception:  # noqa: BLE001 - 文档未就绪
+            return 0
+
     # ── 视口跟踪（信号驱动，无 QTimer）────────────────────
 
     def _connect_viewport_tracking(self):

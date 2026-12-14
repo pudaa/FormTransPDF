@@ -174,9 +174,14 @@ class MainWindow(
         self._setup_window_chrome()
         self._connect_signals()
         self._migrate_legacy_history()  # 旧版平铺输出一次性入库（幂等）
+        self._reading_timer = QTimer(self)
+        self._reading_timer.setSingleShot(True)
+        self._reading_timer.timeout.connect(self._save_reading_state)
+
         self._import_zotero()           # 首次启动把 Zotero 库登记进书架
         self._show_page(self.LIBRARY_PAGE)
         self._refresh_library_caption()
+        self._restore_session()         # 恢复上次打开的标签（可配置关闭）
         self._history.refresh()
         self.setAcceptDrops(True)
         self._start_engine_load()
@@ -192,6 +197,7 @@ class MainWindow(
         同时关闭内置翻译引擎：确保 llama-server 子进程被回收，
         不留孤儿进程占显存（老大需求：不翻译时显存占用为零）。
         """
+        self._save_reading_state()      # 关窗前落一次阅读位置
         if hasattr(self, "_viewer"):
             self._viewer.shutdown()
         try:
@@ -905,6 +911,7 @@ class MainWindow(
             return
         self._doc_tabs.pop(index)
         self._doc_tab_bar.remove_tab(index)
+        self._save_reading_state()
 
         if not self._doc_tabs:
             self._active_doc_index = -1
@@ -1284,6 +1291,14 @@ class MainWindow(
         self._open_btn.clicked.connect(self._on_select_file)
         self._translate_toolbar_btn.clicked.connect(self._on_translate)
         self._settings_btn.clicked.connect(self._open_settings_dialog)
+        # 滚动空闲 1.2s 后记一次阅读位置（避免每次像素滚动都写库）
+        try:
+            self._viewer.verticalScrollBar().valueChanged.connect(
+                lambda *_: self._reading_timer.start(1200)
+            )
+        except Exception:  # noqa: BLE001 - 视口未就绪则忽略
+            logger.debug("阅读位置跟踪未接上", exc_info=True)
+
         # 面板状态 → 底部状态条（30 处 set_status 调用无需改动）
         self._settings.status_changed.connect(self._on_status_text)
         self._settings.translating_changed.connect(self._on_translating_changed)
@@ -1363,18 +1378,101 @@ class MainWindow(
             return
         try:
             total = self._library.documents.count()
-            # 迁移进来的老结果只有 documents.status='done'，没有 translations 行，
-            # 所以两个口径要取并集，否则页头会出现"全列表已译、计数却是 0"。
-            done_by_status = int(
-                self._library.conn.execute(
-                    "SELECT COUNT(*) FROM documents"
-                    " WHERE deleted_at IS NULL AND status = 'done'"
-                ).fetchone()[0]
-            )
-            done = max(done_by_status, len(self._library.translations.doc_ids_with_output()))
+            done = self._library.count_translated_documents()
         except Exception:  # noqa: BLE001 - 计数失败不应影响界面
             return
         page.set_caption(f"{total} 篇 · 已译 {done} 篇")
+
+    # ═══════════════════════════════════════════════════════════
+    # 阅读态持久化（页码 + 打开的标签）
+    # ═══════════════════════════════════════════════════════════
+
+    def _current_reader_page(self) -> int:
+        """当前阅读页（0 基）。双视口/单视口都取第一个能拿到导航器的视口。"""
+        viewer = getattr(self, "_viewer", None)
+        if viewer is None:
+            return 0
+        getter = getattr(viewer, "current_page", None)
+        if callable(getter):
+            try:
+                return int(getter())
+            except Exception:  # noqa: BLE001 - 退回到逐个视口探测
+                pass
+        holders = [
+            viewer,
+            getattr(viewer, "_pdf_view", None),
+            getattr(viewer, "_source_view", None),
+            getattr(viewer, "_result_view", None),
+        ]
+        for holder in holders:
+            if holder is None:
+                continue
+            navigator = getattr(holder, "pageNavigator", None)
+            if not callable(navigator):
+                continue
+            try:
+                return int(navigator().currentPage())
+            except Exception:  # noqa: BLE001 - 文档未就绪时跳过
+                continue
+        return 0
+
+    def _save_reading_state(self) -> None:
+        """把当前标签集合与页码写回书架（关闭/切标签/滚动空闲时调用）。"""
+        if getattr(self, "_library", None) is None:
+            return
+        try:
+            from src.core.library.session import OpenTab
+
+            page = self._current_reader_page()
+            active = self._active_doc_tab()
+            tabs: list[OpenTab] = []
+            for idx, tab in enumerate(self._doc_tabs):
+                if not tab.doc_id:
+                    continue
+                tabs.append(
+                    OpenTab(
+                        idx=idx,
+                        doc_id=tab.doc_id,
+                        view=tab.view,
+                        page=page if tab is active else 0,
+                    )
+                )
+            self._library.session.save_tabs(tabs)
+            if active is not None and active.doc_id and page > 0:
+                self._library.documents.update_reading(active.doc_id, page)
+        except Exception:  # noqa: BLE001 - 保存失败不应影响阅读
+            logger.debug("保存阅读态失败", exc_info=True)
+
+    def _restore_session(self) -> None:
+        """启动恢复上次打开的标签（受 restore_session / restore_page 配置控制）。"""
+        if getattr(self, "_library", None) is None:
+            return
+        try:
+            from src.ui.services.config_store import ConfigStore
+
+            store = ConfigStore()
+            if not store.get_bool("restore_session"):
+                return
+            self._suppress_page_restore = not store.get_bool("restore_page")
+            saved = self._library.session.load_tabs()
+        except Exception:  # noqa: BLE001 - 恢复失败就从空书架开始
+            logger.debug("恢复会话失败", exc_info=True)
+            return
+        finally:
+            self._suppress_page_restore = False
+
+        if not saved:
+            return
+        opened = 0
+        for tab in saved:
+            try:
+                self._open_document(tab.doc_id)
+                opened += 1
+            except Exception:  # noqa: BLE001 - 单篇失败不影响其它
+                logger.debug("恢复标签失败：doc_id=%s", tab.doc_id, exc_info=True)
+        if opened:
+            logger.info("恢复上次会话：%d 个标签", opened)
+            self._go_reader()
 
     def _build_status_bar(self) -> QWidget:
         """窗口底部状态条：状态文字 + 翻译进度。"""
@@ -1432,12 +1530,39 @@ class MainWindow(
         )
         self._translate_toolbar_btn.setEnabled(can)
 
+    def _on_theme_requested(self, mode: str) -> None:
+        """设置窗口切主题：走应用级 set_theme（会写回配置）。"""
+        app = QApplication.instance()
+        setter = getattr(app, "set_theme", None)
+        if setter is not None:
+            setter(mode)
+        self._refresh_theme()
+
+    def _on_zotero_reimport(self) -> None:
+        """从 Zotero 重新导入（只补新文档，不重复登记）。"""
+        from src.core.library import zotero
+
+        try:
+            report = zotero.import_from_zotero(self._library)
+        except Exception:  # noqa: BLE001 - 导入失败不应让窗口崩溃
+            logger.warning("Zotero 重新导入失败", exc_info=True)
+            return
+        logger.info("Zotero 重新导入：%s", report.summary())
+        relinked = zotero.relink_missing_sources(self._library)
+        self._history.refresh()
+        self._refresh_library_caption()
+        logger.info("重新关联源文件：%d 篇", relinked)
+
     def _open_settings_dialog(self) -> None:
         """打开设置窗口（非模态：调参时阅读器仍可用，配置即改即存）。"""
         if getattr(self, "_settings_dialog", None) is None:
             from src.ui.dialogs.settings_dialog import SettingsDialog
 
-            self._settings_dialog = SettingsDialog(self._settings, self)
+            self._settings_dialog = SettingsDialog(self._settings, self._library, self)
+            self._settings_dialog.theme_requested.connect(self._on_theme_requested)
+            self._settings_dialog.zotero_reimport_requested.connect(
+                self._on_zotero_reimport
+            )
         self._settings_dialog.show()
         self._settings_dialog.raise_()
         self._settings_dialog.activateWindow()

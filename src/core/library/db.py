@@ -226,6 +226,27 @@ class Library:
             self._session = SessionRepository(self)
         return self._session
 
+    def count_translated_documents(self) -> int:
+        """有译文的文档数 —— 全应用唯一口径。
+
+        两种来源并存：迁移/老结果只有 documents.status='done'（没有 translations 行），
+        新翻译会同时写 translations。只查任何一边都会漏，取两者的较大值。
+        """
+        try:
+            by_status = int(
+                self.conn.execute(
+                    "SELECT COUNT(*) FROM documents"
+                    " WHERE deleted_at IS NULL AND status = 'done'"
+                ).fetchone()[0]
+            )
+        except Exception:  # noqa: BLE001 - 库未就绪时按 0 计
+            by_status = 0
+        try:
+            by_output = len(self.translations.doc_ids_with_output())
+        except Exception:  # noqa: BLE001
+            by_output = 0
+        return max(by_status, by_output)
+
     def close(self) -> None:
         try:
             self._conn.close()

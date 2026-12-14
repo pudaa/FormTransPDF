@@ -63,6 +63,7 @@ class FormTransPDFApp(QApplication):
         self._set_app_icon()
 
         self._theme_manager = ThemeManager()
+        self._load_saved_theme()
         self._apply_theme()
 
 
@@ -88,10 +89,37 @@ class FormTransPDFApp(QApplication):
         self.setFont(create_body_font(11))
         self.setStyleSheet(build_stylesheet(tp))
 
+    def _load_saved_theme(self) -> None:
+        """按配置恢复上次的主题（配置读取失败就用默认亮色）。"""
+        try:
+            from src.ui.services.config_store import ConfigStore
+
+            if ConfigStore().get_str("theme") == "dark":
+                self._theme_manager.set_mode(ThemeMode.DARK)
+        except Exception:  # noqa: BLE001 - 主题读取失败不应影响启动
+            pass
+
+    def _save_theme(self) -> None:
+        try:
+            from src.ui.services.config_store import ConfigStore
+
+            ConfigStore().set("theme", "dark" if self._theme_manager.is_dark else "light")
+        except Exception:  # noqa: BLE001 - 写配置失败不影响使用
+            pass
+
+    def set_theme(self, mode: str) -> None:
+        """按名字设置主题（设置窗口用），并写回配置。"""
+        self._theme_manager.set_mode(
+            ThemeMode.DARK if str(mode).lower() == "dark" else ThemeMode.LIGHT
+        )
+        self._apply_theme()
+        self._save_theme()
+
     def toggle_theme(self) -> None:
         """切换亮/暗主题并刷新 UI"""
         self._theme_manager.toggle()
         self._apply_theme()
+        self._save_theme()
 
     @property
     def theme_manager(self) -> ThemeManager:

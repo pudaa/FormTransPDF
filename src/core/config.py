@@ -25,6 +25,11 @@ DEFAULTS: dict[str, Any] = {
     "lang_out": "zh",
     "output_mode": "dual",
     "quick_translate_auto_popup": True,
+    # 外观
+    "theme": "light",              # light | dark
+    # 阅读连续性
+    "restore_session": True,       # 启动时恢复上次打开的标签
+    "restore_page": True,          # 打开文档时回到上次页码
 }
 
 # 旧键兼容：新键缺失时回退读取（只读不写）

@@ -177,6 +177,10 @@ class DualRoughViewer(QWidget):
         self._left.goto_page(page_number)
         self._right.goto_page(page_number)
 
+    def current_page(self) -> int:
+        """当前页（0 基）：两栏滚动同步，取左栏（原文）为准。"""
+        return self._left.current_page()
+
     # ── 粗糙翻译（委托右栏；左栏保持原文透明）────────────
 
     @property
