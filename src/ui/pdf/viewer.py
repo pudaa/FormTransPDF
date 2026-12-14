@@ -126,6 +126,10 @@ class PDFViewerCore(QWidget):
         # 文本选中状态
         self._doc_id = 0
         self._text_spans: dict[int, list[TextSpan]] = {}  # page -> spans
+        # page -> 图元矩形（PDF 坐标）。必须在 __init__ 建好：
+        # 切标签走 _activate_session 的实例从没跑过 load_pdf，异步 obstacles 回调
+        # 先到就会 AttributeError（表现为标签页切换后刷出几十条 CRITICAL）。
+        self._text_obstacles: dict[int, list] = {}
         self._selecting = False
         self._select_start = QPoint()
         self._selected_text = ""
@@ -387,6 +391,13 @@ class PDFViewerCore(QWidget):
         self._text_spans = session["spans"]
         self._cover_segments = session["segments"]
         self._rough_translations = session["translations"]
+        # 与 spans/segments 一样指向会话里的同一份 dict（会话被中断后补提取时，
+        # 回调要写回同一份数据，否则译文块避让用的图元矩形会丢）。
+        # 注意不能用 `or {}`：空 dict 是假值，会另建一份让会话那份永远收不到数据。
+        obstacles = session.get("obstacles")
+        if obstacles is None:
+            obstacles = session["obstacles"] = {}
+        self._text_obstacles = obstacles
         # 视图模式（原文/译文）是「视图状态」而非文档数据，不随 session 共享：
         # 双栏下左右栏必须独立（左栏固定原文），若从 session 恢复 mode，
         # 同一 session dict 被左右栏共享 → 左右都变译文 / 互相污染。
@@ -1036,10 +1047,17 @@ class PDFViewerCore(QWidget):
         self._extract_refresh.start()
 
     def _on_obstacles_ready(self, page_num: int, obstacles: list, doc_id: int):
-        """后台返回单页图元区域（图片/表格线），供合并块避让。"""
-        if doc_id != self._doc_id:
+        """后台返回单页图元区域（图片/表格线），供合并块避让。
+
+        这是跨线程异步回调：viewer 可能已切换文档/重建/销毁，所以既要比 doc_id，
+        也要容忍属性缺失（老实例 / 会话激活路径），绝不能把异常抛进事件循环。
+        """
+        if doc_id != self._doc_id or not self._doc_is_valid():
             return
-        self._text_obstacles[page_num] = obstacles
+        store = getattr(self, "_text_obstacles", None)
+        if store is None:
+            store = self._text_obstacles = {}
+        store[page_num] = obstacles
 
     def _on_text_all_ready(self, doc_id: int):
         if doc_id == self._doc_id:
